@@ -1,3 +1,5 @@
+> FROZEN on 2026-12-02. Nothing is added to this file and nobody keeps it up. It tells what was planned and built until that day. Where it and the code differ, the code is right: read the code, its comments and README.md.
+
 # Schemas: assisted accounts, stakes, the fund and escrow
 
 Design settled 2026-10-23. This file is the specification for the build laid
