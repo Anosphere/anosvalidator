@@ -3,6 +3,7 @@ import { SPENDING } from '../accounts/account-types.js';
 import { env } from '../config/env.js';
 import { canonicalHash, canonicalize } from '../crypto/canonical.js';
 import { decodeDigest, digestMatches, sha256 } from '../crypto/hash.js';
+import { lineMoment } from '../daddy/moments.js';
 import { pool } from '../db/pool.js';
 import { insertLink } from '../garlic-chain/garlic-chain.queries.js';
 import {
@@ -740,26 +741,27 @@ export function votePasses({ forWeight, againstWeight }) {
  * hex strings: approved, its vote closed, and the tally passing. A closed
  * proposal whose vote failed is moved to archives here, outcome voteFailed,
  * with its votes, by the validator that finds it while building its list;
- * nothing is written for it.
+ * nothing is written for it. It leaves at the moment its vote closed: that
+ * is the date its `left` line in the daddy table carries (src/daddy/).
  */
 export async function findReadyProposalIds() {
   const ready = [];
   const failed = [];
   for (const proposal of await findClosedProposals()) {
-    (votePasses(proposal) ? ready : failed).push(proposal.transactionId);
+    (votePasses(proposal) ? ready : failed).push(proposal);
   }
   if (failed.length > 0) {
     const client = await pool.connect();
     try {
-      for (const transactionId of failed) {
-        await moveToArchives(client, FUND_PROPOSALS, VOTE_FAILED, transactionId);
+      for (const { transactionId, voteClosesAt } of failed) {
+        await moveToArchives(client, FUND_PROPOSALS, VOTE_FAILED, transactionId, lineMoment(voteClosesAt));
         console.log('vote failed:', transactionId.toString('hex'));
       }
     } finally {
       client.release();
     }
   }
-  return ready.map((transactionId) => transactionId.toString('hex'));
+  return ready.map(({ transactionId }) => transactionId.toString('hex'));
 }
 
 /**

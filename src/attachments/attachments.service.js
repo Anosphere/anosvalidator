@@ -136,7 +136,7 @@ export async function receiveAttachment(body, kinds) {
       receipts,
     }),
   });
-  if (proved.approved) await kind.onAccepted(transactionId, stored.ref);
+  if (proved.approved) await kind.onAccepted(transactionId, stored.ref, body.payload.signedAt);
   return { ...outcome, ...proved };
 }
 
@@ -301,7 +301,7 @@ export async function receiveProofOfAttachmentAcceptance(body) {
   // the effect.
   if (!located.approved) {
     const marked = await located.kind.markApproved(transactionId, located.ref);
-    if (marked) await located.kind.onAccepted(transactionId, located.ref);
+    if (marked) await located.kind.onAccepted(transactionId, located.ref, located.signedAt);
   }
 
   return {
@@ -387,7 +387,7 @@ export async function checkAttachmentSignatures(body, kinds) {
  * Finds the stored follow-up with this attachmentId for this transaction:
  * the holding table that has the transaction says which kinds to ask, and
  * each kind looks through what it stored (findStored). Returns
- * { kind, approved, ref } or null.
+ * { kind, approved, ref, signedAt } or null.
  */
 async function locateAttachment(transactionId, attachmentId) {
   const held = await findHeld(transactionId);

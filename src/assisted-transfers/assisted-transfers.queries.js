@@ -1,3 +1,10 @@
+import {
+  APPROVED,
+  FOLLOW_UP_APPROVED,
+  FOLLOW_UP_STORED,
+  STORED,
+  appendLine,
+} from '../daddy/daddy.queries.js';
 import { query } from '../db/pool.js';
 
 /**
@@ -14,7 +21,10 @@ import { query } from '../db/pool.js';
  *
  * Ids are Buffers of 32 raw bytes, matching the BYTEA columns; pg sends a
  * Buffer parameter as bytea. Slot names come from ASSISTED_SLOTS, a fixed
- * list, never from a request, so they are safe to put into the SQL text.
+ * list, never from a request.
+ *
+ * Every write is a line of the daddy table (src/daddy/daddy.queries.js),
+ * whose trigger makes the change here; the reads are plain.
  */
 
 /** The three slot columns, each with a `<slot>_approved` flag next to it. */
@@ -76,11 +86,11 @@ function checkSlot(slot) {
  */
 export async function insertAssisted({ transactionId, accountId, futureDate, ogTransaction }) {
   try {
-    await query(
-      `INSERT INTO assisted_transfers (transaction_id, account_id, og_transaction, future_date)
-       VALUES ($1, $2, $3::jsonb, $4)`,
-      [transactionId, accountId, JSON.stringify(ogTransaction), futureDate ?? null],
-    );
+    await appendLine(STORED, 'assisted_transfers', transactionId, {
+      accountId: accountId.toString('hex'),
+      ogTransaction,
+      futureDate: futureDate ?? null,
+    });
     return { inserted: true };
   } catch (err) {
     if (err.code !== UNIQUE_VIOLATION) throw err;
@@ -106,11 +116,7 @@ export async function findAssisted(transactionId) {
  * arriving at once cannot both claim to have done it.
  */
 export async function markAssistedApproved(transactionId) {
-  const { rowCount } = await query(
-    'UPDATE assisted_transfers SET approved = true WHERE transaction_id = $1 AND approved = false',
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(APPROVED, 'assisted_transfers', transactionId);
 }
 
 /**
@@ -121,12 +127,7 @@ export async function markAssistedApproved(transactionId) {
  */
 export async function setAssistedSlot(transactionId, slot, object) {
   checkSlot(slot);
-  const { rowCount } = await query(
-    `UPDATE assisted_transfers SET ${slot} = $2::jsonb
-     WHERE transaction_id = $1 AND ${slot} IS NULL`,
-    [transactionId, JSON.stringify(object)],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_STORED, 'assisted_transfers', transactionId, { slot, object });
 }
 
 /**
@@ -136,12 +137,7 @@ export async function setAssistedSlot(transactionId, slot, object) {
  */
 export async function markAssistedSlotApproved(transactionId, slot) {
   checkSlot(slot);
-  const { rowCount } = await query(
-    `UPDATE assisted_transfers SET ${slot}_approved = true
-     WHERE transaction_id = $1 AND ${slot} IS NOT NULL AND ${slot}_approved = false`,
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_APPROVED, 'assisted_transfers', transactionId, { slot });
 }
 
 /**

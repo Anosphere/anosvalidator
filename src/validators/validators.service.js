@@ -479,11 +479,15 @@ async function leadRound() {
     console.log(`official list: ${official.length}`);
 
     // 3. Everyone writes, this validator included: the own write right
-    // after the send, so it stands whatever the peers' answers bring.
-    const answers = await sendOfficialList(official);
-    const written = await writeApproved(official);
+    // after the send, so it stands whatever the peers' answers bring. Every
+    // send of this list carries one moment, listedAt, and the own write
+    // takes it too: each validator stores it with the rows the list takes
+    // out, and the tables check goes by it (src/daddy/tables-check.js).
+    const listedAt = new Date().toISOString();
+    const answers = await sendOfficialList(official, undefined, listedAt);
+    const written = await writeApproved(official, listedAt);
     console.log(`wrote ${written.length}`);
-    const receipts = await settleRoundAnswers(answers, (peers) => sendOfficialList(official, peers), 'did not write', { secondSendFirst: true });
+    const receipts = await settleRoundAnswers(answers, (peers) => sendOfficialList(official, peers, listedAt), 'did not write', { secondSendFirst: true });
     if (receipts === RESTART) continue;
     if (receipts === null) return;
     for (const { id, transactionIds } of receipts) {
@@ -648,7 +652,7 @@ export async function receiveOfficialList(body) {
   const checked = await checkLeaderCall(body, OFFICIAL_LIST);
   if (!checked.ok) return checked;
 
-  const written = await writeApproved(checked.payload.transactionIds);
+  const written = await writeApproved(checked.payload.transactionIds, checked.payload.sentAt);
   return {
     ok: true,
     written,

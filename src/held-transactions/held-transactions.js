@@ -5,7 +5,7 @@ import {
   insertAssisted,
   markAssistedApproved,
 } from '../assisted-transfers/assisted-transfers.queries.js';
-import { query } from '../db/pool.js';
+import { APPROVAL_TAKEN_BACK, appendLine } from '../daddy/daddy.queries.js';
 import {
   ESCROW_CONFLICT_REASONS,
   findEscrow,
@@ -138,9 +138,5 @@ export async function findHeld(transactionId) {
  */
 export async function takeApprovalBack(table, transactionId) {
   if (!HELD_TABLE_NAMES.includes(table)) throw new Error(`${table} is not a holding table`);
-  const { rowCount } = await query(
-    `UPDATE ${table} SET approved = false WHERE transaction_id = $1 AND approved`,
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(APPROVAL_TAKEN_BACK, table, transactionId);
 }

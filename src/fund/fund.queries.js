@@ -1,3 +1,10 @@
+import {
+  APPROVED,
+  FOLLOW_UP_APPROVED,
+  FOLLOW_UP_STORED,
+  STORED,
+  appendLine,
+} from '../daddy/daddy.queries.js';
 import { query } from '../db/pool.js';
 
 /**
@@ -10,6 +17,9 @@ import { query } from '../db/pool.js';
  *
  * Ids are Buffers of 32 raw bytes, matching the BYTEA columns; pg sends a
  * Buffer parameter as bytea.
+ *
+ * Every write is a line of the daddy table (src/daddy/daddy.queries.js),
+ * whose trigger makes the change here; the reads are plain.
  */
 
 /** The two ways a guardian may vote, as guardian_votes.vote holds them. */
@@ -58,11 +68,12 @@ function toRow(row) {
  */
 export async function insertProposal({ transactionId, accountId, ogTransaction, voteClosesAt, proposerWeight }) {
   try {
-    await query(
-      `INSERT INTO fund_proposals (transaction_id, account_id, og_transaction, vote_closes_at, proposer_weight)
-       VALUES ($1, $2, $3::jsonb, $4, $5)`,
-      [transactionId, accountId, JSON.stringify(ogTransaction), voteClosesAt, proposerWeight],
-    );
+    await appendLine(STORED, 'fund_proposals', transactionId, {
+      accountId: accountId.toString('hex'),
+      ogTransaction,
+      voteClosesAt,
+      proposerWeight,
+    });
     return { inserted: true };
   } catch (err) {
     if (err.code !== UNIQUE_VIOLATION) throw err;
@@ -89,16 +100,13 @@ export async function findProposal(transactionId) {
  * once cannot both claim to have done it.
  */
 export async function markProposalApproved(transactionId) {
-  const { rowCount } = await query(
-    'UPDATE fund_proposals SET approved = true WHERE transaction_id = $1 AND approved = false',
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(APPROVED, 'fund_proposals', transactionId);
 }
 
 /**
  * The tally: every approved proposal whose vote has closed, in id order, as
- * { transactionId (Buffer), forWeight, againstWeight }, both Numbers.
+ * { transactionId (Buffer), voteClosesAt (a Date), forWeight,
+ * againstWeight }, the two weights Numbers.
  * forWeight is proposer_weight plus the weight of the approved votes for;
  * againstWeight the weight of the approved votes against. Guardians who did
  * not vote count for nothing. Whether that passes is the service's call
@@ -106,7 +114,7 @@ export async function markProposalApproved(transactionId) {
  */
 export async function findClosedProposals() {
   const { rows } = await query(
-    `SELECT p.transaction_id,
+    `SELECT p.transaction_id, p.vote_closes_at,
             p.proposer_weight
               + coalesce((SELECT sum(v.weight) FROM guardian_votes v
                           WHERE v.transaction_id = p.transaction_id AND v.approved AND v.vote = 'for'), 0)
@@ -120,6 +128,7 @@ export async function findClosedProposals() {
   );
   return rows.map((row) => ({
     transactionId: row.transaction_id,
+    voteClosesAt: row.vote_closes_at,
     forWeight: Number(row.for_weight),
     againstWeight: Number(row.against_weight),
   }));
@@ -247,13 +256,12 @@ export async function findProposalConflicts({ transactionId, accountId }) {
  * the backstop for two votes racing past the check that runs first.
  */
 export async function insertVote({ transactionId, guardianAccountId, vote, weight, signature }) {
-  const { rowCount } = await query(
-    `INSERT INTO guardian_votes (transaction_id, guardian_account_id, vote, weight, signature)
-     VALUES ($1, $2, $3, $4, $5::jsonb)
-     ON CONFLICT (transaction_id, guardian_account_id) DO NOTHING`,
-    [transactionId, guardianAccountId, vote, weight, JSON.stringify(signature)],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_STORED, 'guardian_votes', transactionId, {
+    guardianAccountId: guardianAccountId.toString('hex'),
+    vote,
+    weight,
+    signature,
+  });
 }
 
 /**
@@ -303,10 +311,7 @@ export async function findProposalVotes(transactionId) {
  * when there is no such row or it was approved already.
  */
 export async function markVoteApproved(transactionId, guardianAccountId) {
-  const { rowCount } = await query(
-    `UPDATE guardian_votes SET approved = true
-     WHERE transaction_id = $1 AND guardian_account_id = $2 AND approved = false`,
-    [transactionId, guardianAccountId],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_APPROVED, 'guardian_votes', transactionId, {
+    guardianAccountId: guardianAccountId.toString('hex'),
+  });
 }

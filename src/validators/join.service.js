@@ -68,13 +68,27 @@ const STATES = Object.freeze([COUNTED, BEHIND, BUSY, CATCH_UP, VOTING, INCLUDED,
 /** Whether this validator counts itself: false at boot. */
 let counted = false;
 
+/** When this validator last began to count itself, in milliseconds; null while it does not. */
+let countedAt = null;
+
 /** The in-memory flag, as /health answers it and app.js reads it. */
 export function isCounted() {
   return counted;
 }
 
+/**
+ * The moment this validator last began to count itself, in milliseconds,
+ * or null while it does not. The tables check shows no hash for a cut
+ * before it (src/daddy/tables-check.js).
+ */
+export function countedSince() {
+  return countedAt;
+}
+
 /** Sets the flag: true once the join loop finds this validator counted, false when its peers refuse it as ignored, its self-check finds it out of step twice in a row (self-check.js), or, as the leader, its look finds it behind the network (validators.service.js settleChainEnds). */
 export function setCounted(flag) {
+  if (flag && !counted) countedAt = Date.now();
+  if (!flag) countedAt = null;
   counted = flag;
 }
 

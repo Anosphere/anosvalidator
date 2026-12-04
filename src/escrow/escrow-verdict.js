@@ -1,4 +1,5 @@
 import { findInRows } from '../attachments/stored-attachments.js';
+import { lineMoment } from '../daddy/moments.js';
 import { pool } from '../db/pool.js';
 import { ESCROW_TRANSFERS } from '../held-transactions/held-transactions.js';
 import { ARBITRATED_CANCEL, moveToArchives } from '../records/records.queries.js';
@@ -81,14 +82,15 @@ export const escrowVerdict = Object.freeze({
    * Once DECIDING_VERDICTS approved verdicts say cancel, the escrow leaves
    * for archives with its arbitrations, unless success got there first: the
    * first verdict to reach that many decides, and a success decision leaves
-   * the escrow to the next leader round.
+   * the escrow to the next leader round. The escrow leaves at the own date,
+   * `signedAt`, of the verdict whose approval decided it.
    */
-  async onAccepted(transactionId) {
+  async onAccepted(transactionId, ref, signedAt) {
     if ((await countApprovedVerdicts(transactionId, 'cancel')) < DECIDING_VERDICTS) return;
     if ((await countApprovedVerdicts(transactionId, 'success')) >= DECIDING_VERDICTS) return;
     const client = await pool.connect();
     try {
-      await moveToArchives(client, ESCROW_TRANSFERS, ARBITRATED_CANCEL, transactionId);
+      await moveToArchives(client, ESCROW_TRANSFERS, ARBITRATED_CANCEL, transactionId, lineMoment(signedAt));
     } finally {
       client.release();
     }

@@ -1,3 +1,11 @@
+import {
+  APPROVED,
+  FOLLOW_UP_APPROVED,
+  FOLLOW_UP_STORED,
+  STORED,
+  appendLeftLines,
+  appendLine,
+} from '../daddy/daddy.queries.js';
 import { query } from '../db/pool.js';
 
 /**
@@ -16,6 +24,9 @@ import { query } from '../db/pool.js';
  *
  * Ids are Buffers of 32 raw bytes, matching the BYTEA columns; pg sends a
  * Buffer parameter as bytea.
+ *
+ * Every write is a line of the daddy table (src/daddy/daddy.queries.js),
+ * whose trigger makes the change here; the reads are plain.
  */
 
 /**
@@ -44,11 +55,11 @@ const UNIQUE_VIOLATION = '23505';
  */
 export async function insertLocked({ transactionId, accountId, futureDate, ogTransaction }) {
   try {
-    await query(
-      `INSERT INTO locked_transactions (transaction_id, account_id, future_date, og_transaction)
-       VALUES ($1, $2, $3, $4::jsonb)`,
-      [transactionId, accountId, futureDate, JSON.stringify(ogTransaction)],
-    );
+    await appendLine(STORED, 'locked_transactions', transactionId, {
+      accountId: accountId.toString('hex'),
+      futureDate,
+      ogTransaction,
+    });
     return { inserted: true };
   } catch (err) {
     if (err.code !== UNIQUE_VIOLATION) throw err;
@@ -91,11 +102,7 @@ export async function findLocked(transactionId) {
  * so two proofs arriving at once cannot both claim to have done it.
  */
 export async function markLockedApproved(transactionId) {
-  const { rowCount } = await query(
-    'UPDATE locked_transactions SET approved = true WHERE transaction_id = $1 AND approved = false',
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(APPROVED, 'locked_transactions', transactionId);
 }
 
 /**
@@ -106,12 +113,7 @@ export async function markLockedApproved(transactionId) {
  * past the check that runs first.
  */
 export async function setLockedCancellation(transactionId, object) {
-  const { rowCount } = await query(
-    `UPDATE locked_transactions SET cancellation = $2::jsonb
-     WHERE transaction_id = $1 AND cancellation IS NULL`,
-    [transactionId, JSON.stringify(object)],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_STORED, 'locked_transactions', transactionId, { slot: 'cancellation', object });
 }
 
 /**
@@ -119,12 +121,7 @@ export async function setLockedCancellation(transactionId, object) {
  * when the slot is empty, there is no such row, or it was approved already.
  */
 export async function markLockedCancellationApproved(transactionId) {
-  const { rowCount } = await query(
-    `UPDATE locked_transactions SET cancellation_approved = true
-     WHERE transaction_id = $1 AND cancellation IS NOT NULL AND cancellation_approved = false`,
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_APPROVED, 'locked_transactions', transactionId, { slot: 'cancellation' });
 }
 
 /**
@@ -163,7 +160,11 @@ export async function findLockedApproved(transactionIds) {
   }));
 }
 
-/** Deletes the locked transactions with these ids (Buffers). */
-export async function deleteLocked(transactionIds) {
-  await query('DELETE FROM locked_transactions WHERE transaction_id = ANY($1)', [transactionIds]);
+/**
+ * Takes locked transactions out of the table: one `left` line each.
+ * `leaving` is one { transactionId (a Buffer), body } per transaction, the
+ * body as daddy.queries.js leftBody makes it.
+ */
+export async function deleteLocked(leaving) {
+  await appendLeftLines('locked_transactions', leaving);
 }

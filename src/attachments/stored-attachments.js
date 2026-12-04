@@ -16,15 +16,16 @@ import { canonicalHash } from '../crypto/canonical.js';
  * locked-transactions.queries.js, assisted-transfers.queries.js and
  * escrow.queries.js return it; null when there is no row) among
  * `slotNames` whose stored object's payload hashes to `attachmentId` (32
- * raw bytes). Returns { approved, ref } with `ref` the slot name, which
- * markApproved takes, or null.
+ * raw bytes). Returns { approved, ref, signedAt } with `ref` the slot name,
+ * which markApproved takes, and `signedAt` the stored object's own date, or
+ * null.
  */
 export function findInSlots(row, slotNames, attachmentId) {
   if (!row) return null;
   for (const slot of slotNames) {
     const { object, approved } = row.slots[slot];
     if (object !== null && canonicalHash(object.payload).equals(attachmentId)) {
-      return { approved, ref: slot };
+      return { approved, ref: slot, signedAt: object.payload.signedAt };
     }
   }
   return null;
@@ -33,14 +34,14 @@ export function findInSlots(row, slotNames, attachmentId) {
 /**
  * The row of `rows` (votes or arbitrations, each with the stored object as
  * `signature` and its approved flag) whose stored object's payload hashes to
- * `attachmentId` (32 raw bytes). Returns { approved, ref } with `ref` the
- * row's `refField` (the signer's account id), which markApproved takes, or
- * null.
+ * `attachmentId` (32 raw bytes). Returns { approved, ref, signedAt } with
+ * `ref` the row's `refField` (the signer's account id), which markApproved
+ * takes, and `signedAt` the stored object's own date, or null.
  */
 export function findInRows(rows, refField, attachmentId) {
   for (const row of rows) {
     if (canonicalHash(row.signature.payload).equals(attachmentId)) {
-      return { approved: row.approved, ref: row[refField] };
+      return { approved: row.approved, ref: row[refField], signedAt: row.signature.payload.signedAt };
     }
   }
   return null;

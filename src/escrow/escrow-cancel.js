@@ -1,3 +1,4 @@
+import { lineMoment } from '../daddy/moments.js';
 import { pool } from '../db/pool.js';
 import { ESCROW_TRANSFERS } from '../held-transactions/held-transactions.js';
 import { RECEIVER_CANCELLED, moveToLogs } from '../records/records.queries.js';
@@ -35,11 +36,11 @@ export const escrowCancel = escrowSignatureKind({
     return canBeSentInAgain(row.ogTransaction.payload) ? NOT_YET : null;
   },
 
-  /** The escrow leaves for logs, cancelled by its buyer. */
-  async onAccepted(transactionId) {
+  /** The escrow leaves for logs, cancelled by its buyer, at the cancel's own date, `signedAt`. */
+  async onAccepted(transactionId, ref, signedAt) {
     const client = await pool.connect();
     try {
-      await moveToLogs(client, ESCROW_TRANSFERS, RECEIVER_CANCELLED, transactionId);
+      await moveToLogs(client, ESCROW_TRANSFERS, RECEIVER_CANCELLED, transactionId, lineMoment(signedAt));
     } finally {
       client.release();
     }

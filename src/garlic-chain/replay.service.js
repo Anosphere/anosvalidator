@@ -346,13 +346,15 @@ export async function adoptIgnoredList(ids, source) {
  * (validators.client.js getHealth), the answers that carry `chain` kept
  * and grouped by tail, (position, recordHash). The largest group must hold
  * more than half of the kept answers. Resolves with { majority: true,
- * tail: { position, recordHash }, leader, ignored, sources, answered,
- * asked, agreeing }: the group's tail, the leader most of the group names
+ * tail: { position, recordHash }, leader, ignored, sources, tables,
+ * answered, asked, agreeing }: the group's tail, the leader most of the group names
  * (a tie goes to the lower id; null when most name none), the ignored
  * list most of the group's counted members on this validator's registry
  * name (null when there is none: a member on another registry cannot know
- * a row it lacks), the group's validators lowest id first, and the counts;
- * or { majority: false, answered, asked }.
+ * a row it lacks), the group's validators lowest id first, `tables` (what
+ * each kept answer of a validator that counts itself shows of its tables
+ * checks, src/daddy/tables-check.js: one list a validator, empty for one
+ * that shows none), and the counts; or { majority: false, answered, asked }.
  */
 export async function sweepHealth() {
   const peers = await findMemberPeers(env.validator.id);
@@ -367,7 +369,8 @@ export async function sweepHealth() {
     if (!Number.isInteger(position) || typeof recordHash !== 'string') continue;
     const sameRegistry = isObject(body.registry) && body.registry.hash === ownRegistry;
     const ignored = body.counted === true && sameRegistry && Array.isArray(body.ignored) ? body.ignored : null;
-    kept.push({ peer, position, recordHash, leader: body.leader, ignored });
+    const tables = body.counted === true ? (Array.isArray(body.tables) ? body.tables : []) : null;
+    kept.push({ peer, position, recordHash, leader: body.leader, ignored, tables });
   }
 
   const groups = new Map();
@@ -389,6 +392,7 @@ export async function sweepHealth() {
     leader: mostNamed(largest.map(({ leader }) => leader)),
     ignored: mostNamedList(largest.filter(({ ignored }) => ignored !== null).map(({ ignored }) => ignored)),
     sources: largest.map(({ peer }) => peer).sort((a, b) => a.id - b.id),
+    tables: kept.filter(({ tables }) => tables !== null).map(({ tables }) => tables),
     answered: kept.length,
     asked: peers.length,
     agreeing: largest.length,

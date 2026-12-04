@@ -1,4 +1,5 @@
 import { env } from '../config/env.js';
+import { shownTablesHashes } from '../daddy/tables-check.js';
 import { query } from '../db/pool.js';
 import { findTailRow } from '../garlic-chain/garlic-chain.queries.js';
 import { version } from '../util/version.js';
@@ -25,9 +26,11 @@ export async function checkDatabase() {
  * applied (registry.service.js); read from the tables on every call, the
  * chain's tail as { position, recordHash } (garlic-chain.queries.js
  * findTailRow), the leader's id or null, and the ids this validator
- * ignores, ascending (validators.queries.js); and `counted`, the in-memory
- * flag of join.service.js. The three table reads are null when the
- * database cannot be read, which the status already says.
+ * ignores, ascending (validators.queries.js); `counted`, the in-memory
+ * flag of join.service.js; and `tables`, the hashes of this validator's
+ * last two tables checks, newest first, each { at, hash }, empty before
+ * its first (src/daddy/tables-check.js). The three table reads are null
+ * when the database cannot be read, which the status already says.
  */
 export async function identity() {
   const tables = await readTables();
@@ -39,6 +42,7 @@ export async function identity() {
     leader: tables.leader,
     ignored: tables.ignored,
     counted: isCounted(),
+    tables: shownTablesHashes(),
   };
 }
 

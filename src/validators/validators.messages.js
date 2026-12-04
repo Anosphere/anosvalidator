@@ -620,22 +620,25 @@ export async function sendReadyAnnouncement(peers) {
  * written receipt (checkListAnswer). Resolves with one { id, transactionIds }
  * (the ids that validator wrote) or { id, reason } per validator called, in
  * ascending id order. `peers`, optional, is the list to send to instead of
- * every counted peer: the one re-send after no answer.
+ * every counted peer: the one re-send after no answer. `sentAt`, optional,
+ * is the moment the list was first sent: a second send of the same list
+ * carries it again, since every validator stores it with the rows the
+ * list takes out (accounts.service.js writeApproved).
  *
  *   payload: {
  *     type:           'officialList'
  *     leader:         this validator's id
  *     transactionIds: [ hex, ... ]  the transactions to write, in id order
- *     sentAt:         ISO 8601 timestamp
+ *     sentAt:         ISO 8601 timestamp, of the first send of this list
  *   }
  *   signature: { key }
  */
-export async function sendOfficialList(transactionIds, peers) {
+export async function sendOfficialList(transactionIds, peers, sentAt = new Date().toISOString()) {
   const payload = {
     type: OFFICIAL_LIST,
     leader: env.validator.id,
     transactionIds,
-    sentAt: new Date().toISOString(),
+    sentAt,
   };
   const list = { payload, signature: signPayload(payload) };
 

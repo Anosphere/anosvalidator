@@ -1,4 +1,5 @@
 import { env } from '../config/env.js';
+import { tablesFinding } from '../daddy/tables-check.js';
 import { ownTail, sweepHealth } from '../garlic-chain/replay.service.js';
 import { isCounted, setCounted, startJoinLoop } from './join.service.js';
 import { findLeaderId } from './validators.queries.js';
@@ -33,6 +34,11 @@ import { isBusy } from './validators.service.js';
  * it holds the busy flag (a round, a vote or a join it leads), nothing
  * without a majority, and nothing when it is ahead of the others: a
  * validator that is ahead waits for a person, as before.
+ *
+ * The same look serves the tables check (src/daddy/tables-check.js): every
+ * validator shows the hash of its seven waiting tables on its health, and a
+ * counted validator whose hash is not the one that more than half show for
+ * the same check writes one line. Nothing else follows from it here.
  *
  * The others are read first and the own tables after, and the look at the
  * others takes time: as long as the slowest health answer, up to the call
@@ -104,6 +110,14 @@ export async function selfCheck() {
       lastFinding = null;
       return;
     }
+
+    // The tables check's look (src/daddy/tables-check.js): one line when
+    // this validator's hash of its seven waiting tables is not the one
+    // that more than half of the counted validators show for the same
+    // check. It only writes the line: it is none of the three findings, it
+    // is not remembered, and nothing joins again because of it.
+    const tablesLine = tablesFinding(sweep.tables);
+    if (tablesLine !== null) console.log(`self-check: ${tablesLine}`);
 
     // 5. Nothing found.
     if (finding === null) {

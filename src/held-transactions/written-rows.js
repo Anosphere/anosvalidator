@@ -1,3 +1,4 @@
+import { ALREADY_ON_CHAIN, CLEARED, leftBody } from '../daddy/daddy.queries.js';
 import { pool } from '../db/pool.js';
 import { HELD_TABLE_NAMES } from './held-transactions.js';
 
@@ -27,9 +28,11 @@ import { HELD_TABLE_NAMES } from './held-transactions.js';
  *                        row the leader no longer holds goes, and how a row
  *                        gets the follow-ups it missed.
  *
- * A plain delete, as the sweep of unapproved rows is (unapproved-sweep.js),
- * with one log line per row. Only the five holding tables and their two
- * child tables; never the chain, the accounts, the logs or the archives.
+ * Each row goes by a `left` line of the daddy table that keeps nothing of
+ * it (src/daddy/daddy.queries.js), as in the sweep of unapproved rows
+ * (unapproved-sweep.js), with one log line per row. Only the five holding
+ * tables and their two child tables; never the chain, the accounts, the
+ * logs or the archives.
  */
 
 /** The child tables, both keyed by transaction_id: an escrow's arbitrations and a proposal's votes. Their rows go first. */
@@ -43,9 +46,9 @@ const CHILD_TABLES = Object.freeze(['escrow_arbitrations', 'guardian_votes']);
  */
 export function dropWrittenHeldRows() {
   return deleteHeldRows(
-    (table) => `DELETE FROM ${table} h
-       WHERE EXISTS (SELECT 1 FROM garlic_chain g WHERE g.transaction_id = h.transaction_id)
-       RETURNING h.transaction_id`,
+    (table) => `SELECT DISTINCT h.transaction_id FROM ${table} h
+       WHERE EXISTS (SELECT 1 FROM garlic_chain g WHERE g.transaction_id = h.transaction_id)`,
+    ALREADY_ON_CHAIN,
     (table, id) => `dropped held ${table} transaction ${id}: already on the chain`,
   );
 }
@@ -58,27 +61,36 @@ export function dropWrittenHeldRows() {
  */
 export function clearHeldRows() {
   return deleteHeldRows(
-    (table) => `DELETE FROM ${table} RETURNING transaction_id`,
+    (table) => `SELECT DISTINCT h.transaction_id FROM ${table} h`,
+    CLEARED,
     (table, id) => `cleared held ${table} transaction ${id}: the join takes the leader's rows`,
   );
 }
 
 /**
- * One database transaction: `statement(table)` on the two child tables,
- * then on the five holding tables (held-transactions.js HELD_TABLE_NAMES).
- * After the commit, `line(table, id)` is logged for every row the five
- * tables lost, the id as hex. Resolves with their number.
+ * One database transaction: for the two child tables, then for the five
+ * holding tables (held-transactions.js HELD_TABLE_NAMES), one `left` line
+ * in the daddy table for every transaction id that `pick(table)` selects,
+ * with `why` in its body and nothing kept (src/daddy/daddy.queries.js
+ * leftBody); the table's trigger deletes the rows. After the commit,
+ * `line(table, id)` is logged for every row the five tables lost, the id
+ * as hex. Resolves with their number.
  */
-async function deleteHeldRows(statement, line) {
+async function deleteHeldRows(pick, why, line) {
   const deleted = [];
+  const body = JSON.stringify(leftBody(why));
+  const statement = (table) => `INSERT INTO daddy (kind, table_name, transaction_id, body)
+       SELECT 'left', '${table}', picked.transaction_id, $1::jsonb
+       FROM (${pick(table)}) AS picked
+       RETURNING transaction_id`;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     for (const table of CHILD_TABLES) {
-      await client.query(statement(table));
+      await client.query(statement(table), [body]);
     }
     for (const table of HELD_TABLE_NAMES) {
-      const { rows } = await client.query(statement(table));
+      const { rows } = await client.query(statement(table), [body]);
       for (const row of rows) {
         deleted.push({ table, id: row.transaction_id.toString('hex') });
       }

@@ -2,7 +2,8 @@ import { ACCOUNT_CREATION, checkCreateAccountSignaturesAndIds } from '../account
 import { KINDS, checkAttachmentSignatures } from '../attachments/attachments.service.js';
 import { canonicalize } from '../crypto/canonical.js';
 import { decodeDigest } from '../crypto/hash.js';
-import { pool, query } from '../db/pool.js';
+import { COPIED, appendLine } from '../daddy/daddy.queries.js';
+import { query } from '../db/pool.js';
 import {
   FUND_PROPOSAL,
   PAYMENT_TO_FUND,
@@ -26,9 +27,9 @@ import {
  * 19): the five holding tables, a page at a time, child rows and
  * attachments with them. The leader's side reads a page as the wire
  * carries it (readHeldRows); the joiner's side checks every row and
- * inserts it with every column as received (storeHeldRows), with plain
- * inserts of its own: the five insert functions of the holding tables are
- * untouched.
+ * inserts it with every column as received (storeHeldRows), by a line of
+ * the daddy table of a kind of its own, copied: the five insert functions
+ * of the holding tables are untouched.
  *
  * On the wire a row is every column of the table in camelCase: bytes as
  * hex, JSONB as it is, timestamps as ISO 8601, booleans and integers as
@@ -257,40 +258,34 @@ async function findStored(table, transactionId) {
   return rows.length === 0 ? null : rows[0].og_transaction;
 }
 
-/** The row and its child rows, inserted with every column as received, in one database transaction. */
+/**
+ * The row and its child rows, inserted with every column as received: one
+ * line of the daddy table, kind copied (src/daddy/daddy.queries.js), whose
+ * trigger inserts the row and its child rows in one statement.
+ */
 async function insertRow(table, spec, wire) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await insertOne(client, table, spec.columns, wire);
-    if (spec.children) {
-      for (const kid of wire[spec.children.key]) {
-        await insertOne(client, spec.children.table, spec.children.columns, kid);
-      }
-    }
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
+  const body = { row: toStored(wire, spec.columns) };
+  if (spec.children) {
+    body.children = wire[spec.children.key].map((kid) => toStored(kid, spec.children.columns));
   }
+  await appendLine(COPIED, table, decodeDigest(wire.transactionId), body);
 }
 
-async function insertOne(client, table, columns, wire) {
-  const names = Object.keys(columns);
-  const placeholders = names.map((column, i) => (columns[column] === JSON_VALUE ? `$${i + 1}::jsonb` : `$${i + 1}`));
-  const values = names.map((column) => fromWire(wire[camel(column)], columns[column]));
-  await client.query(`INSERT INTO ${table} (${names.join(', ')}) VALUES (${placeholders.join(', ')})`, values);
-}
-
-/** A wire value as the database takes it. */
-function fromWire(value, kind) {
-  if (value === null) return null;
-  if (kind === BYTES) return decodeDigest(value);
-  if (kind === JSON_VALUE) return JSON.stringify(value);
-  if (kind === TIME) return new Date(value);
-  return value;
+/**
+ * A wire row as the database writes a row as JSON (to_jsonb), which is
+ * what a copied line carries: the columns by their own names, bytes as \x
+ * and hex, a time as ISO 8601, the rest as received.
+ */
+function toStored(wire, columns) {
+  const stored = {};
+  for (const [column, kind] of Object.entries(columns)) {
+    const value = wire[camel(column)];
+    stored[column] = value === null ? null
+      : kind === BYTES ? `\\x${value}`
+        : kind === TIME ? new Date(value).toISOString()
+          : value;
+  }
+  return stored;
 }
 
 /** Returns a description of the first structural problem with a wire row of `spec`, or null. */

@@ -1,3 +1,10 @@
+import {
+  APPROVED,
+  FOLLOW_UP_APPROVED,
+  FOLLOW_UP_STORED,
+  STORED,
+  appendLine,
+} from '../daddy/daddy.queries.js';
 import { query } from '../db/pool.js';
 
 /**
@@ -10,7 +17,10 @@ import { query } from '../db/pool.js';
  *
  * Ids are Buffers of 32 raw bytes, matching the BYTEA columns; pg sends a
  * Buffer parameter as bytea. Slot names come from ESCROW_SLOTS, a fixed
- * list, never from a request, so they are safe to put into the SQL text.
+ * list, never from a request.
+ *
+ * Every write is a line of the daddy table (src/daddy/daddy.queries.js),
+ * whose trigger makes the change here; the reads are plain.
  */
 
 /** The three slot columns, each with a `<slot>_approved` flag next to it. */
@@ -76,11 +86,11 @@ function checkSlot(slot) {
  */
 export async function insertEscrow({ transactionId, accountId, accountIdTo, ogTransaction }) {
   try {
-    await query(
-      `INSERT INTO escrow_transfers (transaction_id, account_id, account_id_to, og_transaction)
-       VALUES ($1, $2, $3, $4::jsonb)`,
-      [transactionId, accountId, accountIdTo, JSON.stringify(ogTransaction)],
-    );
+    await appendLine(STORED, 'escrow_transfers', transactionId, {
+      accountId: accountId.toString('hex'),
+      accountIdTo: accountIdTo.toString('hex'),
+      ogTransaction,
+    });
     return { inserted: true };
   } catch (err) {
     if (err.code !== UNIQUE_VIOLATION) throw err;
@@ -106,11 +116,7 @@ export async function findEscrow(transactionId) {
  * arriving at once cannot both claim to have done it.
  */
 export async function markEscrowApproved(transactionId) {
-  const { rowCount } = await query(
-    'UPDATE escrow_transfers SET approved = true WHERE transaction_id = $1 AND approved = false',
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(APPROVED, 'escrow_transfers', transactionId);
 }
 
 /**
@@ -121,12 +127,7 @@ export async function markEscrowApproved(transactionId) {
  */
 export async function setEscrowSlot(transactionId, slot, object) {
   checkSlot(slot);
-  const { rowCount } = await query(
-    `UPDATE escrow_transfers SET ${slot} = $2::jsonb
-     WHERE transaction_id = $1 AND ${slot} IS NULL`,
-    [transactionId, JSON.stringify(object)],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_STORED, 'escrow_transfers', transactionId, { slot, object });
 }
 
 /**
@@ -136,12 +137,7 @@ export async function setEscrowSlot(transactionId, slot, object) {
  */
 export async function markEscrowSlotApproved(transactionId, slot) {
   checkSlot(slot);
-  const { rowCount } = await query(
-    `UPDATE escrow_transfers SET ${slot}_approved = true
-     WHERE transaction_id = $1 AND ${slot} IS NOT NULL AND ${slot}_approved = false`,
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_APPROVED, 'escrow_transfers', transactionId, { slot });
 }
 
 /**
@@ -198,13 +194,11 @@ export async function findEscrowApproved(transactionIds) {
  * verdicts racing past the check that runs first.
  */
 export async function insertArbitration({ transactionId, arbitratorAccountId, verdict, signature }) {
-  const { rowCount } = await query(
-    `INSERT INTO escrow_arbitrations (transaction_id, arbitrator_account_id, verdict, signature)
-     VALUES ($1, $2, $3, $4::jsonb)
-     ON CONFLICT (transaction_id, arbitrator_account_id) DO NOTHING`,
-    [transactionId, arbitratorAccountId, verdict, JSON.stringify(signature)],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_STORED, 'escrow_arbitrations', transactionId, {
+    arbitratorAccountId: arbitratorAccountId.toString('hex'),
+    verdict,
+    signature,
+  });
 }
 
 /**
@@ -231,12 +225,9 @@ export async function findArbitrations(transactionId) {
  * false when there is no such row or it was approved already.
  */
 export async function markArbitrationApproved(transactionId, arbitratorAccountId) {
-  const { rowCount } = await query(
-    `UPDATE escrow_arbitrations SET approved = true
-     WHERE transaction_id = $1 AND arbitrator_account_id = $2 AND approved = false`,
-    [transactionId, arbitratorAccountId],
-  );
-  return rowCount === 1;
+  return appendLine(FOLLOW_UP_APPROVED, 'escrow_arbitrations', transactionId, {
+    arbitratorAccountId: arbitratorAccountId.toString('hex'),
+  });
 }
 
 /** How many approved verdicts on this escrow say `verdict` (one of VERDICTS). */

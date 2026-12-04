@@ -1,3 +1,4 @@
+import { APPROVED, STORED, appendLeftLines, appendLine } from '../daddy/daddy.queries.js';
 import { query } from '../db/pool.js';
 
 /**
@@ -7,6 +8,9 @@ import { query } from '../db/pool.js';
  *
  * Ids are Buffers of 32 raw bytes, matching the BYTEA columns; pg sends a
  * Buffer parameter as bytea.
+ *
+ * Every write is a line of the daddy table (src/daddy/daddy.queries.js),
+ * whose trigger makes the change here; the reads are plain.
  */
 
 /**
@@ -38,11 +42,7 @@ const UNIQUE_VIOLATION = '23505';
  */
 export async function insertPending({ transactionId, accountId, ogTransaction }) {
   try {
-    await query(
-      `INSERT INTO pending (transaction_id, account_id, og_transaction)
-       VALUES ($1, $2, $3::jsonb)`,
-      [transactionId, accountId, JSON.stringify(ogTransaction)],
-    );
+    await appendLine(STORED, 'pending', transactionId, { accountId: accountId.toString('hex'), ogTransaction });
     return { inserted: true };
   } catch (err) {
     if (err.code !== UNIQUE_VIOLATION) throw err;
@@ -72,11 +72,7 @@ export async function findPending(transactionId) {
  * so two proofs arriving at once cannot both claim to have done it.
  */
 export async function markApproved(transactionId) {
-  const { rowCount } = await query(
-    'UPDATE pending SET approved = true WHERE transaction_id = $1 AND approved = false',
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(APPROVED, 'pending', transactionId);
 }
 
 /**
@@ -109,7 +105,11 @@ export async function findApproved(transactionIds) {
   }));
 }
 
-/** Deletes the pending transactions with these ids (Buffers). */
-export async function deletePending(transactionIds) {
-  await query('DELETE FROM pending WHERE transaction_id = ANY($1)', [transactionIds]);
+/**
+ * Takes pending transactions out of the table: one `left` line each.
+ * `leaving` is one { transactionId (a Buffer), body } per transaction, the
+ * body as daddy.queries.js leftBody makes it.
+ */
+export async function deletePending(leaving) {
+  await appendLeftLines('pending', leaving);
 }

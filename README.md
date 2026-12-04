@@ -176,7 +176,7 @@ A transaction is `{ payload, signatures }`, signed by the account's keys under t
 | Route | Level | What it does |
 | --- | --- | --- |
 | `GET /` | none | Answers `Hello, World!` as plain text. |
-| `GET /health` | none | Whether the database answers, and who this validator is: id, key, commit, registry hash, chain end, leader, ignored ids, whether it counts itself. |
+| `GET /health` | none | Whether the database answers, and who this validator is: id, key, commit, registry hash, chain end, leader, ignored ids, whether it counts itself, and its tables hashes. |
 
 ### accounts/
 
@@ -281,6 +281,7 @@ The routes that other validators call. `/chain-links` is answered by `garlic-cha
 | `ignore_votes` | one vote that changes who is counted: a passed one on every validator that applied it, a failed one on its starter; never deleted. |
 | `nonces` | one nonce that was seen on a signed read: a second request with it is a replay. |
 | `masterpod_reports` | one waiting transfer that this validator has told the masterpod about; never changed or deleted. |
+| `daddy` | one write to one of the five holding tables or their two child tables; the seven are derived from it by a trigger; never changed or deleted. |
 
 The five tables `pending`, `locked_transactions`, `assisted_transfers`, `escrow_transfers` and `fund_proposals` are the **holding tables**: a transaction waits in one of them until a leader round writes it. They share a shape: `transaction_id` is the primary key, `account_id` is unique (one outstanding transaction per account), `og_transaction` holds the submission as received, and `approved` turns true once every validator accepted it. A transaction whose transaction id or account id is found in any holding table, or whose transaction id is on the chain, is refused. `src/held-transactions/held-transactions.js` is the registry of the five, so one code path stores, finds and approves in all of them. A row that is still unapproved `UNAPPROVED_AGE_LIMIT_SECONDS` after it was stored is dropped by the validator that holds it, a plain delete, once a minute (`src/held-transactions/unapproved-sweep.js`): an account can send nothing through a validator that holds such a row.
 
@@ -1172,8 +1173,9 @@ time. The same package on both ends means the bytes cannot differ.
 
 ```
 src/
-  server.js             says who this is, checks the database, the chain write and the balance trigger, runs genesis,
-                        applies the registry, starts the server, the join loop and the three timers, and shuts down cleanly
+  server.js             says who this is, checks the database, the chain write, the balance trigger and the daddy table's trigger,
+                        gives the waiting rows of before a line in the daddy table, runs genesis,
+                        applies the registry, starts the server, the join loop and the four timers, and shuts down cleanly
   app.js                builds the Express app: CORS, the answer while this validator is not counted, the routers
   config/               the settings, read and checked once at the start
   db/                   the shared connection pool
@@ -1195,6 +1197,7 @@ src/
   held-transactions/    the registry of the five holding tables, the rows that a joiner pulls, the sweep of unapproved rows,
                         the waiting rows of a validator that comes back
   records/              the moves into the logs and the archives
+  daddy/                the daddy table, whose lines the seven waiting tables are derived from, and the tables check
   garlic-chain/         the chain: the write of links, the chunk read, the replay of a chunk and the catch-up pass
   masterpod/            the three calls to the masterpod, and the report of waiting transfers
   reads/                the reads: five for an account about itself, two for the attestors, five public

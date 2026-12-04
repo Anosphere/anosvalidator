@@ -84,6 +84,19 @@ function lockMinutesFor(accountType) {
   return 0;
 }
 
+/**
+ * How many minutes ahead a transaction with this payload is dated: its
+ * type's lock, for a break-glass move the lock of the sender's account
+ * type (`accountType`), and 0 for a transaction that is no transfer. The
+ * tables check takes it off createdAt, so that a row stands where it came
+ * in (src/daddy/tables-check.js).
+ */
+export function lockMinutesOf(payload, accountType) {
+  const type = TRANSFER_TYPES.get(payload.transactionType);
+  if (!type) return 0;
+  return type.lockMinutes ?? lockMinutesFor(accountType);
+}
+
 /** True when `transactionType` is one of the six transfer types. */
 export function isTransferType(transactionType) {
   return TRANSFER_TYPES.has(transactionType);

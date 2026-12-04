@@ -1,4 +1,5 @@
 import { env } from '../config/env.js';
+import { UNAPPROVED, leftBody } from '../daddy/daddy.queries.js';
 import { query } from '../db/pool.js';
 import { HELD_TABLE_NAMES } from './held-transactions.js';
 
@@ -18,8 +19,9 @@ import { HELD_TABLE_NAMES } from './held-transactions.js';
  *
  * So every validator drops, on its own, any held row that is still
  * unapproved UNAPPROVED_AGE_LIMIT_SECONDS after it was stored
- * (env.unapprovedAgeLimitSeconds). A plain delete, in all five tables, with
- * no trace but a log line. Safe because an approval round is over long
+ * (env.unapprovedAgeLimitSeconds). A delete in all five tables, each row by
+ * a `left` line of the daddy table that keeps nothing of it
+ * (src/daddy/daddy.queries.js), with a log line. Safe because an approval round is over long
  * before the limit: the send with its timeout, the wait for an ignore vote
  * and the one re-send, then the proof, add up to well under two minutes
  * against the five minutes set in network/testnet.env; since 2026-11-19
@@ -52,10 +54,12 @@ export async function sweepUnapproved() {
   for (const table of HELD_TABLE_NAMES) {
     try {
       const { rows } = await query(
-        `DELETE FROM ${table}
-         WHERE NOT approved AND created_at < now() - make_interval(secs => $1)
+        `INSERT INTO daddy (kind, table_name, transaction_id, body)
+         SELECT 'left', '${table}', h.transaction_id, $2::jsonb
+         FROM ${table} h
+         WHERE NOT h.approved AND h.created_at < now() - make_interval(secs => $1)
          RETURNING transaction_id`,
-        [limit],
+        [limit, JSON.stringify(leftBody(UNAPPROVED))],
       );
       for (const row of rows) {
         console.log(`dropped unapproved ${table} transaction ${row.transaction_id.toString('hex')}: older than ${limit} seconds`);

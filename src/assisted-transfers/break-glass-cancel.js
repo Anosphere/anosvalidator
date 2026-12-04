@@ -1,5 +1,6 @@
 import { BREAK_GLASS_PAIR } from '../accounts/account-signatures.js';
 import { findInSlots } from '../attachments/stored-attachments.js';
+import { lineMoment } from '../daddy/moments.js';
 import { pool } from '../db/pool.js';
 import { ASSISTED_TRANSFERS } from '../held-transactions/held-transactions.js';
 import { USER_CANCELLED, moveToLogs } from '../records/records.queries.js';
@@ -61,11 +62,11 @@ export const breakGlassCancel = Object.freeze({
     return markAssistedSlotApproved(transactionId, slot);
   },
 
-  /** The move leaves for logs, cancelled by the break-glass pair. */
-  async onAccepted(transactionId) {
+  /** The move leaves for logs, cancelled by the break-glass pair, at the cancel's own date, `signedAt`. */
+  async onAccepted(transactionId, ref, signedAt) {
     const client = await pool.connect();
     try {
-      await moveToLogs(client, ASSISTED_TRANSFERS, USER_CANCELLED, transactionId);
+      await moveToLogs(client, ASSISTED_TRANSFERS, USER_CANCELLED, transactionId, lineMoment(signedAt));
     } finally {
       client.release();
     }
