@@ -3,6 +3,7 @@ import { canonicalHash } from '../crypto/canonical.js';
 import { decodeDigest, digestMatches } from '../crypto/hash.js';
 import { findTailRow } from '../garlic-chain/garlic-chain.queries.js';
 import { isObject } from '../util/is-object.js';
+import { askedBreakVersion, breakVersionOf } from '../validators/break-version.js';
 import { isCounted } from '../validators/join.service.js';
 import { getHealth, postToValidators } from '../validators/validators.client.js';
 import { postToPeers } from '../validators/validators.messages.js';
@@ -300,19 +301,30 @@ async function postReport(report, target) {
  * This validator's own check of another validator (a registry row): its
  * health within the timeout (validators.client.js getHealth), reachable
  * when it answered 200 with chain.position, chain.recordHash and leader
- * equal to this validator's own. Returns { reachable: true } or
- * { reachable: false, reason }. The voters and the starter of a vote use it
- * (votes.service.js), and an originator on a peer that refused
+ * equal to this validator's own, and with a break version that is not
+ * lower than the one this validator asks for. Returns { reachable: true }
+ * or { reachable: false, reason }. The voters and the starter of a vote
+ * use it (votes.service.js), and an originator on a peer that refused
  * (settleNoAnswers).
  *
- * `mustCount` adds one question, asked last: does the validator count
- * itself (`counted` in its health)? One that does not answers 503 to
- * everything and would pass the check above. It is passed as true where the
- * question is whether to ignore a validator: by the starter of an ignore
- * vote (runVote), by a voter in an ignore vote (receiveIgnoreVote) and by an
+ * `mustCount` adds one question: does the validator count itself
+ * (`counted` in its health)? One that does not answers 503 to everything
+ * and would pass the check above. It is passed as true where the question
+ * is whether to ignore a validator: by the starter of an ignore vote
+ * (runVote), by a voter in an ignore vote (receiveIgnoreVote) and by an
  * originator on a peer that refused (findFailingRefusers). An include vote
  * leaves it false: a joiner does not count itself yet while the others
  * vote on it. The reason is `does not count itself`.
+ *
+ * The break version is asked last, in every use
+ * (src/validators/break-version.js). A page that shows a lower number than
+ * this validator asks for is not reachable, and a page that shows none
+ * counts as 0: the reason is `shows break version N, own M`, and `up:
+ * true` stands beside it. Asked last, that mark says that the validator is
+ * up: it passes every other question. An ignore vote that names such a
+ * validator has the higher floor (votes.service.js). In an include vote
+ * the question keeps a validator on a lower break version out until it has
+ * pulled.
  */
 export async function checkReachable(validator, { mustCount = false } = {}) {
   const answer = await getHealth(validator);
@@ -328,6 +340,9 @@ export async function checkReachable(validator, { mustCount = false } = {}) {
   const leaderId = await findLeaderId();
   if (body.leader !== leaderId) return { reachable: false, reason: `names leader ${body.leader}, own ${leaderId}` };
   if (mustCount && body.counted !== true) return { reachable: false, reason: 'does not count itself' };
+  const asked = askedBreakVersion();
+  const shown = breakVersionOf(body);
+  if (shown < asked) return { reachable: false, reason: `shows break version ${shown}, own ${asked}`, up: true };
   return { reachable: true };
 }
 

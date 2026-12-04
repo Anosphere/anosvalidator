@@ -41,11 +41,20 @@ import { findIgnoreVote, insertIgnoreVote } from './votes.queries.js';
  * leaves the counted set only by a vote. The leader (or the next counted
  * validator in the ring, when the leader itself is named) starts an ignore
  * vote naming the validators that gave no answer, or that refused and fail
- * the health check; every other counted validator checks each named
- * validator's health itself and votes; with every vote yes, a proof
- * carrying every receipt goes round and the named are ignored everywhere.
- * An include vote is the same in the other direction, started by the
- * leader for a joiner (validators/join.service.js).
+ * the health check, or that its look before a round found at another
+ * chain end or on a lower break version (validators/chain-ends.js); every
+ * other counted validator checks each named validator's health itself and
+ * votes; with every vote yes, a proof carrying every receipt goes round
+ * and the named are ignored everywhere. An include vote is the same in the
+ * other direction, started by the leader for a joiner
+ * (validators/join.service.js).
+ *
+ * An ignore vote has a floor, IGNORE_FLOOR_PERCENT, and a higher one,
+ * IGNORE_FLOOR_UP_PERCENT, when it names a validator that is up: one that
+ * passes every question of the health check but the break version, which
+ * checkReachable marks `up`. The starter and each voter learn that from
+ * their own check of each named validator, so each holds the floor that
+ * its own look gives. The request says nothing about it.
  *
  * This file is the receiving side of the three messages (the voter, the
  * proof's receiver, the report's receiver), the starter's side (runVote)
@@ -59,9 +68,13 @@ const queue = [];
  * Handles a vote request from the starter. The checks of checkRequest,
  * then this validator's own check of each named validator (checkReachable;
  * in an ignore vote it also asks whether the validator counts itself).
- * The vote is yes for ignore when no named validator is reachable, yes for
- * include when every one is, no otherwise. Returns { ok: true, vote,
- * results, receipt } with the signed vote, or { ok: false, reason }.
+ * An ignore vote in which that check finds a named validator up (`up`:
+ * it fails the break version alone) has the higher floor,
+ * IGNORE_FLOOR_UP_PERCENT: below it the request is refused, `below the
+ * floor for a validator that is up`, as checkRequest refuses one below the
+ * floor. The vote is yes for ignore when no named validator is reachable,
+ * yes for include when every one is, no otherwise. Returns { ok: true,
+ * vote, results, receipt } with the signed vote, or { ok: false, reason }.
  */
 export async function receiveIgnoreVote(body) {
   const checked = await checkRequest(body);
@@ -69,6 +82,9 @@ export async function receiveIgnoreVote(body) {
   const { payload, named } = checked;
 
   const checks = await Promise.all(named.map((row) => checkReachable(row, { mustCount: payload.action === IGNORE })));
+  if (payload.action === IGNORE && checks.some((check) => check.up) && !(await aboveFloor(named.length, env.network.ignoreFloorUpPercent))) {
+    return { ok: false, reason: BELOW_UP_FLOOR };
+  }
   const results = {};
   let reachable = 0;
   for (const [i, row] of named.entries()) {
@@ -149,10 +165,18 @@ async function checkRequest(request, { receiverNamed = false } = {}) {
   return { ok: true, payload, named };
 }
 
-/** The floor rule: after ignoring `count` more validators the counted rows are still at least IGNORE_FLOOR_PERCENT of the active rows. */
-async function aboveFloor(count) {
+/** What a vote below the higher floor is refused with, by its starter and by a voter. */
+const BELOW_UP_FLOOR = 'below the floor for a validator that is up';
+
+/**
+ * The floor rule: after ignoring `count` more validators the counted rows
+ * are still at least `percent` of the active rows. `percent` is
+ * IGNORE_FLOOR_PERCENT, or IGNORE_FLOOR_UP_PERCENT for a vote that names a
+ * validator that is up.
+ */
+async function aboveFloor(count, percent = env.network.ignoreFloorPercent) {
   const { active, counted } = await findCounts();
-  return (counted - count) * 100 >= env.network.ignoreFloorPercent * active;
+  return (counted - count) * 100 >= percent * active;
 }
 
 /**
@@ -267,7 +291,9 @@ async function applyProof(request, receipts) {
  * or reachable (checkReachable, which here also asks whether the validator
  * counts itself) is dropped with a line (`validator N answers; no vote`),
  * an empty list is nothing, and the floor is checked
- * before anything is sent. Then the request goes to every counted
+ * before anything is sent: the higher floor, IGNORE_FLOOR_UP_PERCENT, when
+ * that check found one of the ids up (`up`), and IGNORE_FLOOR_PERCENT
+ * otherwise. Then the request goes to every counted
  * validator except this one and the named; the vote passed when every one
  * answered yes. Otherwise it failed: the row is stored with outcome failed
  * and the receipts got, each result logged. A voter that gave no answer to
@@ -283,6 +309,7 @@ export async function runVote(validatorIds, action, { retried = false } = {}) {
   if (action === IGNORE) {
     const ignored = await findIgnoredIds();
     const kept = [];
+    let namesOneThatIsUp = false;
     for (const id of ids) {
       if (ignored.includes(id)) {
         console.log(`validator ${id} is ignored already; no vote`);
@@ -298,14 +325,17 @@ export async function runVote(validatorIds, action, { retried = false } = {}) {
         console.log(`validator ${id} answers; no vote`);
         continue;
       }
+      if (check.up) namesOneThatIsUp = true;
       kept.push(id);
     }
     ids = kept;
     if (ids.length === 0) return { passed: false, reason: 'nothing to vote on' };
-    if (!(await aboveFloor(ids.length))) {
+    const percent = namesOneThatIsUp ? env.network.ignoreFloorUpPercent : env.network.ignoreFloorPercent;
+    if (!(await aboveFloor(ids.length, percent))) {
       const { active, counted } = await findCounts();
-      console.log(`no ignore vote naming validator${plural(ids)} ${ids.join(', ')}: below the floor (${counted} counted of ${active} active)`);
-      return { passed: false, reason: 'below the floor' };
+      const reason = namesOneThatIsUp ? BELOW_UP_FLOOR : 'below the floor';
+      console.log(`no ignore vote naming validator${plural(ids)} ${ids.join(', ')}: ${reason} (${counted} counted of ${active} active)`);
+      return { passed: false, reason };
     }
   }
 

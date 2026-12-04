@@ -1,6 +1,7 @@
 import { env } from '../config/env.js';
 import { ownTail } from '../garlic-chain/replay.service.js';
 import { isObject } from '../util/is-object.js';
+import { askedBreakVersion, breakVersionOf } from './break-version.js';
 import { getHealth } from './validators.client.js';
 import { findCountedPeers } from './validators.queries.js';
 
@@ -35,7 +36,8 @@ import { findCountedPeers } from './validators.queries.js';
  *   leaderApart    this validator is not: it is ahead, or on a chain that does not fit
  *   noMajority     no chain end is held by more than half of the counted validators
  *
- * The look compares chain ends only. A health page also carries `leader`
+ * Of what the pages say about the chain and the lead, the look compares
+ * chain ends only. A health page also carries `leader`
  * and `counted`, and the health check of a vote compares them
  * (src/votes/votes.messages.js checkReachable). The look does not. A new
  * leader starts its round the instant it gets the final declaration, and
@@ -55,6 +57,13 @@ import { findCountedPeers } from './validators.queries.js';
  *
  * What the leader then does with a finding is settleChainEnds in
  * validators.service.js.
+ *
+ * The same pages show each validator's break version (break-version.js).
+ * The look reads it too and gives `lowerBreakVersion`: the counted peers
+ * whose page was read and shows a lower number than this validator asks
+ * for. It is no finding of its own. A leader whose look is level names
+ * them in one ignore vote before it sends anything (validators.service.js
+ * leadRound).
  */
 
 /** What a look can find. */
@@ -67,24 +76,31 @@ export const NO_MAJORITY = 'noMajority';
 /**
  * One look: GET /health on every counted peer at once (validators.client.js
  * getHealth), this validator's own chain end (replay.service.js ownTail),
- * and the judgement of judgeChainEnds with `own` added to it.
+ * and the judgement of judgeChainEnds with three things added to it:
+ * `own`; `asked`, the break version this validator asks for at this look
+ * (break-version.js); and `lowerBreakVersion`, the ids, ascending, of the
+ * peers whose page carried a chain and shows a lower one. A page that
+ * cannot be read is not among them.
  */
 export async function lookAtChainEnds() {
   const peers = await findCountedPeers(env.validator.id);
   const own = await ownTail();
   const answers = await Promise.all(peers.map((peer) => getHealth(peer)));
+  const asked = askedBreakVersion();
 
   const ends = [];
   const unread = [];
+  const lowerBreakVersion = [];
   for (const [i, answer] of answers.entries()) {
     const chain = !answer.noAnswer && isObject(answer.body) ? answer.body.chain : null;
     if (isObject(chain) && Number.isInteger(chain.position) && typeof chain.recordHash === 'string') {
       ends.push({ id: peers[i].id, position: chain.position, recordHash: chain.recordHash });
+      if (breakVersionOf(answer.body) < asked) lowerBreakVersion.push(peers[i].id);
     } else {
       unread.push(peers[i].id);
     }
   }
-  return { ...judgeChainEnds({ ownId: env.validator.id, own, ends, unread }), own };
+  return { ...judgeChainEnds({ ownId: env.validator.id, own, ends, unread }), own, asked, lowerBreakVersion };
 }
 
 /**

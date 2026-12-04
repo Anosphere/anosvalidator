@@ -412,8 +412,14 @@ const RESTART = Symbol('restart');
  *      anything is sent. Nothing is written while they differ: a
  *      difference is logged, `chain ends differ: <the groups>`, and
  *      settled by settleChainEnds before step 1, after which the round
- *      starts again or ends. The look runs again whenever the round
- *      starts again;
+ *      starts again or ends. With the chain ends level, the peers that
+ *      the look found on a lower break version than this validator asks
+ *      for (break-version.js) are logged, `validator N shows a lower
+ *      break version than this validator asks for, M`, and named in one
+ *      ignore vote (votes.service.js runVote, which holds the higher
+ *      floor for a validator that is up): passed, the round starts again
+ *      without them; not passed, `the round goes on`, with them. The look
+ *      runs again whenever the round starts again;
  *   1. the ready announcement goes to every counted peer; each answers
  *      with its approved pending list (findReadyIds: approved pending
  *      transactions and due locked ones), in id order;
@@ -460,6 +466,21 @@ async function leadRound() {
       console.log(`chain ends differ: ${look.line}`);
       if ((await settleChainEnds(look)) === RESTART) continue;
       return;
+    }
+
+    // The validators that show a lower break version than this one asks
+    // for (break-version.js): one ignore vote names them all, and a named
+    // validator has no vote in it. Passed, the round starts again without
+    // them. Not passed, or below the floor for a validator that is up, the
+    // round goes on with them.
+    if (look.lowerBreakVersion.length > 0) {
+      const ids = look.lowerBreakVersion;
+      console.log(`validator${ids.length > 1 ? 's' : ''} ${ids.join(', ')} show${ids.length > 1 ? '' : 's'} a lower break version than this validator asks for, ${look.asked}`);
+      if ((await runVote(ids, IGNORE)).passed) {
+        console.log('the round starts again');
+        continue;
+      }
+      console.log('the round goes on');
     }
 
     // 1. Everyone's approved pending list.

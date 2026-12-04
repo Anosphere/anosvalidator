@@ -9,6 +9,7 @@ import { balanceTriggerNames, checkChainWrite } from './garlic-chain/garlic-chai
 import { runGenesis } from './genesis/genesis.service.js';
 import { startUnapprovedSweep, stopUnapprovedSweep } from './held-transactions/unapproved-sweep.js';
 import { startMasterpodReports, stopMasterpodReports } from './masterpod/masterpod-reports.js';
+import { BREAK_VERSION, shownBreakVersion } from './validators/break-version.js';
 import { startJoinLoop } from './validators/join.service.js';
 import { applyRegistry } from './validators/registry.service.js';
 import { startSelfCheck, stopSelfCheck } from './validators/self-check.js';
@@ -120,6 +121,14 @@ try {
   console.error('Registry failed:', err.message);
   process.exit(1);
 }
+
+// The break version (src/validators/break-version.js): the number this
+// code brings, the moment from which it counts, BREAK_VERSION_FROM of
+// network/testnet.env, and the number this validator shows right now.
+console.log(
+  `Break version ${BREAK_VERSION} from ${new Date(env.network.breakVersionFromMs).toISOString()}; ` +
+    `this validator shows ${shownBreakVersion()} now`,
+);
 
 const app = createApp();
 

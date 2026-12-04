@@ -176,7 +176,7 @@ A transaction is `{ payload, signatures }`, signed by the account's keys under t
 | Route | Level | What it does |
 | --- | --- | --- |
 | `GET /` | none | Answers `Hello, World!` as plain text. |
-| `GET /health` | none | Whether the database answers, and who this validator is: id, key, commit, registry hash, chain end, leader, ignored ids, whether it counts itself, and its tables hashes. |
+| `GET /health` | none | Whether the database answers, and who this validator is: id, key, commit, break version, registry, chain end, leader, ignored ids, whether it counts itself, tables hashes. |
 
 ### accounts/
 
@@ -320,11 +320,13 @@ Shared values, in `network/testnet.env`. Each of them is required, but for four 
 | `TIMESTAMP_WINDOW_SECONDS` | `120` | How far the time of a signed read may be from this clock, each way; a nonce is kept twice as long. |
 | `VALIDATOR_CALL_TIMEOUT_SECONDS` | `10` | How long a call to another validator waits for its answer; past it, no answer. A vote request waits twice as long. |
 | `IGNORE_FLOOR_PERCENT` | `51` | The floor: an ignore vote may not leave fewer counted validators than this percent of the active ones. |
+| `IGNORE_FLOOR_UP_PERCENT` | `68` | The higher floor, for an ignore vote that names a validator that is up and shows a lower break version: the same count against this percent. |
 | `JOIN_HOLD_SECONDS` | `120` | How long a joiner may hold the leader's rounds. |
 | `NO_ANSWER_WAIT_SECONDS` | `60` | How long the validator that took a submission waits for the vote on a peer that was silent, or refused and fails the health check, before it sends once more. |
 | `CHAIN_CHUNK_LINKS` | `100` | The most links in one chain chunk. |
 | `HELD_ROWS_PAGE` | `100` | The most rows in one page of held rows. |
 | `UNAPPROVED_AGE_LIMIT_SECONDS` | `300` | How long a held row may stay unapproved before it is dropped; also the age from which an approved waiting transfer is reported to the masterpod. |
+| `BREAK_VERSION_FROM` | `2099-01-01T00:00:00Z` | The moment, in UTC, from which a validator shows this code's break version, and ten seconds later asks it of others; far ahead means not set yet. |
 
 Machine values, in `.env`, and one that neither file names:
 
