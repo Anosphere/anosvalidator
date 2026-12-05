@@ -26,7 +26,10 @@ import {
  * have DECIDING_VERDICTS approved rows decides the escrow: success makes it
  * ready for a leader round (escrow.queries.js findReadyEscrowIds); cancel,
  * the effect on acceptance here, moves the row and its arbitrations to
- * archives, outcome arbitratedCancel.
+ * archives, outcome arbitratedCancel. An arbitrator signs it in the wallet
+ * when they decide, the masterpod keeps it until two verdicts agree, and
+ * only then is it sent to a validator, so its signedAt may lie any time
+ * back (`signedEarlier`, attestation.js).
  *
  * The interface is described in attestation.js.
  */
@@ -37,6 +40,7 @@ export const escrowVerdict = Object.freeze({
   type: 'escrowVerdict',
   table: ESCROW_TRANSFERS,
   signerField: 'arbitratorId',
+  signedEarlier: true,
 
   requiredStake(stake) {
     return holdsRole(stake, ATTESTOR) ? null : 'the arbitrator does not hold attestor stake';

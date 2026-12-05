@@ -2,6 +2,7 @@ import { ANY_TWO_PAIRS, verifyAccountSignatures } from '../accounts/account-sign
 import { assistedTransferCancel } from '../assisted-transfers/assisted-transfer-cancel.js';
 import { attestation } from '../assisted-transfers/attestation.js';
 import { breakGlassCancel } from '../assisted-transfers/break-glass-cancel.js';
+import { env } from '../config/env.js';
 import { canonicalHash, canonicalize } from '../crypto/canonical.js';
 import { decodeDigest, digestMatches } from '../crypto/hash.js';
 import { escrowCancel } from '../escrow/escrow-cancel.js';
@@ -39,7 +40,9 @@ import { verifyPayloadSignature } from '../validators/validators.signing.js';
  *     type:          the kind, one of the nine KINDS
  *     transactionId: the held transaction it attaches to
  *     <signer>:      the signer's account id, under the field the kind names
- *     signedAt:      ISO 8601, recorded, not compared with the clock
+ *     signedAt:      ISO 8601, the signer's clock at the moment of signing;
+ *                    held against this validator's clock when the
+ *                    follow-up arrives (checkSignedAt)
  *     ...the kind's own fields
  *   }
  *   signatures: the signer's account keys, any two pairs, or under the rule
@@ -79,7 +82,8 @@ export const KINDS = Object.freeze([
  * The checks, in order (verifyAttachment): the shape; the held row exists in
  * the kind's table and is approved on this validator; the signer's account
  * exists and holds the stake the kind requires, if any; the signatures
- * verify against that account's keys; the kind's own checks. Then the kind
+ * verify against that account's keys; the date, signedAt against this
+ * validator's clock (checkSignedAt); the kind's own checks. Then the kind
  * stores the object with approved = false (a slot or row taken in the
  * meantime refuses it), and it goes round: an attachment approval to every
  * other active validator, each answer checked as an attachment approved
@@ -161,7 +165,8 @@ export async function receiveAttachment(body, kinds) {
  *      "already present";
  *   4. the embedded follow-up passes every check the originating validator
  *      ran (verifyAttachment, any of the nine kinds), against this
- *      validator's own database, and transactionId is the one it names;
+ *      validator's own database and clock, and transactionId is the one it
+ *      names;
  *   5. the kind stores it here, approved = false.
  * A follow-up that is refused by its kind's own checks in 4, or in 5
  * because its place was taken, puts its transaction's id into the list of
@@ -335,9 +340,13 @@ export async function receiveProofOfAttachmentAcceptance(body) {
  * common and the kind's own, the ids and the signer's account and
  * signatures (checkAttachmentSignatures, lifted out for the held rows a
  * joiner pulls, held-transactions/held-rows.service.js, which runs it and
- * nothing else); then the held row exists in the kind's table and is
- * approved here; the signer's stake qualifies, when the kind requires
- * stake; the kind's own checks against the row. Returns
+ * nothing else); then the date, signedAt against this validator's clock
+ * (checkSignedAt), which is checked here and not in
+ * checkAttachmentSignatures, so the follow-ups in the rows that a
+ * validator copies from another one are never refused for their age; the
+ * held row exists in the kind's table and is approved here; the signer's
+ * stake qualifies, when the kind requires stake; the kind's own checks
+ * against the row. Returns
  * { ok: true, kind, transactionId, attachmentId, context } with the ids as
  * 32-byte Buffers and the context ({ row, signerId, stake }) the kind's
  * store takes, or { ok: false, reason }. A refusal by the kind's own
@@ -349,6 +358,10 @@ async function verifyAttachment(body, kinds) {
   if (!checked.ok) return checked;
   const { kind, transactionId, signerId, signer } = checked;
   const { payload } = body;
+
+  // The date, against this validator's clock.
+  const badDate = checkSignedAt(payload, kind);
+  if (badDate) return { ok: false, reason: badDate };
 
   // The held transaction, approved here.
   const row = await HELD_TABLES[kind.table].find(transactionId);
@@ -369,6 +382,35 @@ async function verifyAttachment(body, kinds) {
   if (own) return { ok: false, reason: own, byKind: true, transactionId };
 
   return { ok: true, kind, transactionId, attachmentId: canonicalHash(payload), context };
+}
+
+const MS_PER_MINUTE = 60_000;
+
+/**
+ * The date of a follow-up, signedAt, against this validator's clock: a
+ * reason, or null. signedAt is the signer's own clock at the moment of
+ * signing. A wallet signs a cancel, an escrow signature or a guardian's
+ * vote and sends it at once, so it is dated now: signedAt must be within
+ * LOCK_OFFSET_MINUTES of this clock, before or after, the bound that the
+ * createdAt of a transfer with no lock has (transfer.service.js
+ * verifyAnosTransfer, check 1b). A kind that names `signedEarlier`, the
+ * attestation and the escrowVerdict, reaches a validator later than it was
+ * signed: the masterpod keeps it from the moment its attestor signs until
+ * the case is decided, which can be days. Its date may lie any time back,
+ * and no more than LOCK_OFFSET_MINUTES ahead. A signedAt that is no date
+ * is refused in every kind.
+ */
+function checkSignedAt(payload, kind) {
+  const ahead = Date.parse(payload.signedAt) - Date.now();
+  const offset = env.locks.offsetMinutes * MS_PER_MINUTE;
+  if (kind.signedEarlier) {
+    if (!(ahead <= offset)) {
+      return `payload.signedAt must be no more than ${env.locks.offsetMinutes} minutes ahead of now`;
+    }
+  } else if (!(Math.abs(ahead) <= offset)) {
+    return `payload.signedAt must be within ${env.locks.offsetMinutes} minutes of now`;
+  }
+  return null;
 }
 
 /**

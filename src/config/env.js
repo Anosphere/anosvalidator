@@ -123,6 +123,10 @@ export const env = Object.freeze({
   // assisted account must be dated within the offset of the validator's
   // clock, before or after. A cancel of an assisted transfer or of an
   // escrow trade waits until its transfer is more than the offset old.
+  // The offset bounds a follow-up's signedAt in the same way: within the
+  // offset of the validator's clock, before or after, and for an
+  // attestation and a verdict no more than the offset ahead
+  // (src/attachments/attachments.service.js checkSignedAt).
   locks: Object.freeze({
     guardedMinutes: requiredInteger('GUARDED_LOCK_MINUTES'),
     vaultMinutes: requiredInteger('VAULT_LOCK_MINUTES'),

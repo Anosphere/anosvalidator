@@ -18,7 +18,10 @@ import { findAssisted, markAssistedSlotApproved, setAssistedSlot } from './assis
  * attestations approved (and no cancellation) is ready for a leader round.
  * An attestation attaches to a break-glass move's row (breakGlassTransfer,
  * docs/schemas.md section 22) exactly as to an assisted transfer's: nothing
- * here reads the row's type.
+ * here reads the row's type. An attestor signs it in the wallet when they
+ * decide, the masterpod keeps it until two attestors have signed, and only
+ * then is it sent to a validator, so its signedAt may lie any time back
+ * (`signedEarlier`).
  *
  * The interface every kind exports, for attachments.service.js:
  *   type, table, signerField: the payload.type, the holding table and the
@@ -26,6 +29,11 @@ import { findAssisted, markAssistedSlotApproved, setAssistedSlot } from './assis
  *   rule (optional): the signing rule the signer's signatures must meet
  *     (account-signatures.js), in place of any two pairs; the
  *     breakGlassCancel names BREAK_GLASS_PAIR;
+ *   signedEarlier (optional): true for a kind that reaches a validator
+ *     later than it was signed, because the masterpod keeps it until its
+ *     case is decided: its signedAt may lie any time back, and is held
+ *     against the clock ahead only (attachments.service.js checkSignedAt);
+ *     the attestation and the escrowVerdict name it;
  *   requiredStake(stake): null, or a reason when the signer's stake (as
  *     stakes.queries.js findStake returns it) does not qualify; or null
  *     when the kind needs no stake;
@@ -52,6 +60,7 @@ export const attestation = Object.freeze({
   type: 'attestation',
   table: ASSISTED_TRANSFERS,
   signerField: 'attestorId',
+  signedEarlier: true,
 
   requiredStake(stake) {
     return holdsRole(stake, ATTESTOR) ? null : 'the attestor does not hold attestor stake';

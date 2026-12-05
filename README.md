@@ -175,7 +175,7 @@ failure:
 
 One row for each route: its path, its level, one sentence. A route is a `POST` unless its row says `GET`. The body, the checks in their order, the refusals and the answer are in the comment above the route's function and in the function: for a transaction the `verify...` and `receive...` functions of the folder's service file, for a follow-up the file of its kind, for a read `src/reads/reads.service.js`, for a message between validators its `receive...` function. The tables stand under the folder of `src/` that answers them.
 
-A transaction is `{ payload, signatures }`, signed by the account's keys under the account signing rules below; a new account is signed by all eight keys that it brings, and they are checked against the keys in its own payload. A follow-up is a signed object of the same shape that attaches to a transaction that waits in a holding table: an attestation, a cancellation, a vote, an escrow signature or a verdict (`src/attachments/attachments.service.js`). Both go round the other validators before they count (the part "Validator-to-validator messages").
+A transaction is `{ payload, signatures }`, signed by the account's keys under the account signing rules below; a new account is signed by all eight keys that it brings, and they are checked against the keys in its own payload. A follow-up is a signed object of the same shape that attaches to a transaction that waits in a holding table: an attestation, a cancellation, a vote, an escrow signature or a verdict (`src/attachments/attachments.service.js`). Its date, `signedAt`, is held against this validator's clock when it arrives: within `LOCK_OFFSET_MINUTES` of it, before or after, and for an attestation and a verdict, which the masterpod keeps until their case is decided, no more than that ahead. Both go round the other validators before they count (the part "Validator-to-validator messages").
 
 ### app.js and health/
 
@@ -312,7 +312,7 @@ Shared values, in `network/testnet.env`. Each of them is required, but for four 
 | `PORT` | `3000` | The port that the server listens on, behind the doorman. |
 | `GUARDED_LOCK_MINUTES` | `10080` | The time lock on a guarded account, in minutes: a week. |
 | `VAULT_LOCK_MINUTES` | `43200` | The time lock on a vault account, in minutes: 30 days. |
-| `LOCK_OFFSET_MINUTES` | `10` | How much more than its lock a guarded or vault transfer may be dated ahead, and how far the date of any other transaction but a new account may be from this clock. |
+| `LOCK_OFFSET_MINUTES` | `10` | How far past its lock a guarded or vault transfer may be dated and how far the date of a follow-up or any other transaction but a new account may be from this clock. |
 | `STAKE_MIN_DAO_VOTE_ANOS` | `10` | The least stake for `daoVote`, in whole anos. |
 | `STAKE_MIN_MODERATOR_ANOS` | `1000` | The least stake for `moderator`. |
 | `STAKE_MIN_ATTESTOR_ANOS` | `1000` | The least stake for `attestor`, and the stake that an attestor or an arbitrator must hold. |
@@ -1010,9 +1010,9 @@ signature: { key }
 
 The receiver checks the shape; that `originatingValidator` is a counted
 validator whose key verifies the signature; that `attachmentId` is the hash
-of the embedded payload; runs the kind's checks against its own database;
-stores the follow-up with `approved = false`; logs `correct` and answers
-`200` with:
+of the embedded payload; holds the follow-up's `signedAt` against its own
+clock and runs the kind's checks against its own database; stores the
+follow-up with `approved = false`; logs `correct` and answers `200` with:
 
 ```
 payload: {
