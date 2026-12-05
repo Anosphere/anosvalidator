@@ -30,7 +30,8 @@ import { isBusy, runLeader } from './validators.service.js';
  * a check that found one, of whatever kind, makes the validator stop
  * counting itself and join again (join.service.js startJoinLoop): the join
  * loop catches up, brings the waiting rows in line and has it counted
- * again, through an include vote when it was voted out.
+ * again, through an include vote when it was voted out, unless the leader
+ * tells it to stay out (below).
  *
  * The check does nothing while the validator is not counted, nothing while
  * it holds the busy flag (a round, a vote or a join it leads), nothing

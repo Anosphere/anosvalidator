@@ -104,7 +104,8 @@ export function setCounted(flag) {
 }
 
 /**
- * What every send watches for (validators.messages.js postToPeers): more
+ * What every send through postToPeers watches for (validators.messages.js;
+ * an approval send with `direct` goes past it): more
  * than half of the peers answering 400 `validator <own> is ignored` means
  * the network does not count this validator any more. It stops counting
  * itself and runs the join loop again from its first step.
@@ -425,7 +426,8 @@ function sleep(ms) {
  *      ends the loop, the validator serving but not counted;
  *   4. join requests to the leader (joinThrough) until counted, `counted
  *      at position P`; a refusal, no answer or a stop of the handshake goes
- *      back to step 1 after the wait.
+ *      back to step 1 after the wait, and an answer `ignored` after the
+ *      moment that it names.
  * An error thrown anywhere in it is caught by keepJoining, which runs the
  * loop again after the wait.
  */

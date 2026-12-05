@@ -52,8 +52,10 @@ after a failure. The boot log, in order:
 ```
 Validator <id>, public key <66 hex>
 Connected to PostgreSQL 17.x at 127.0.0.1:5432/anos
+Carried <n> held rows over into the daddy table   (only at the first start with the daddy table, when rows waited)
 Genesis accounts written                 (or: Genesis accounts in place)
 Registry <16 hex>, <n> active
+Break version 1 from <the moment of BREAK_VERSION_FROM>; this validator shows <0 or 1> now
 Validator <id> listening on http://localhost:3000
 no validator answers yet                 (every ten seconds while nobody answers)
 network tail: position <P>, <k> of <n> agree, leader <L>
@@ -96,6 +98,10 @@ Balance trigger check failed: the balance trigger of this database does not name
 
 Under systemd the start is tried again every five seconds, so the
 validator comes up by itself once that line has run.
+
+The start then looks for the trigger of the daddy table in the same way
+(`Daddy trigger check failed: ...`), and gives every row that waited before
+the daddy table a line there: `Carried N held rows over into the daddy table`.
 
 A stop (SIGTERM or SIGINT) waits for a round, a vote or a join that this
 validator leads, at most 30 seconds, and starts none meanwhile. While it
@@ -176,7 +182,7 @@ A transaction is `{ payload, signatures }`, signed by the account's keys under t
 | Route | Level | What it does |
 | --- | --- | --- |
 | `GET /` | none | Answers `Hello, World!` as plain text. |
-| `GET /health` | none | Whether the database answers, and who this validator is: id, key, commit, break version, registry, chain end, leader, ignored ids, whether it counts itself, tables hashes. |
+| `GET /health` | none | Whether the database answers, and who this validator is: id, key, commit, break version, registry, chain end, leader, ignored ids, `counted`, `tookItselfOut`, tables hashes. |
 
 ### accounts/
 
@@ -240,25 +246,25 @@ The two attestor reads are not paged: the holding tables are small. They answer 
 
 ### validators/
 
-The routes that other validators call. `/chain-links` is answered by `garlic-chain/`, and the two vote routes and the report by `votes/`. What each message carries is the part "Validator-to-validator messages".
+The routes that other validators call. `/chain-links` is answered by `garlic-chain/`, the two vote routes and the report by `votes/`, and the checks of `/tables-rows` are in `daddy/`. What each message carries is the part "Validator-to-validator messages".
 
 | Route | Level | What it does |
 | --- | --- | --- |
-| `/transaction-approval` | validator | A transaction that another validator took: this one runs the same checks, stores it unapproved and answers a signed receipt. |
+| `/transaction-approval` | validator | A transaction that another validator took, or sends in a vote for a refusal: this one runs the same checks, stores it unapproved and answers a signed receipt. |
 | `/proof-of-acceptance` | validator | The proof that every counted validator approved a transaction; this one marks its own row approved. |
-| `/attachment-approval` | validator | A follow-up that another validator took: this one runs the same checks, stores it unapproved and answers a signed receipt. |
+| `/attachment-approval` | validator | A follow-up that another validator took, or sends in a vote for a refusal: this one runs the same checks, stores it unapproved and answers a signed receipt. |
 | `/proof-of-attachment-acceptance` | validator | The proof that every counted validator approved a follow-up; this one marks it approved and applies what the follow-up does. |
 | `/ready-announcement` | leader | The leader opens a round; this validator answers the ids of everything that it is ready to write. |
 | `/official-list` | leader | The ids that every validator is ready to write; this one writes what it holds of them and answers the ids written. |
 | `/final-declaration` | leader | The leader ends its round and names the next leader, which this validator records. |
-| `/chain-links` | member | The links above a position, ascending, at most `CHAIN_CHUNK_LINKS` of them, for a validator that catches up. |
-| `/ignore-vote` | validator | A request to vote on whether validators stop or start being counted, from the leader or, when the leader is named, the next in the ring. |
+| `/chain-links` | member | The links above a position, ascending, at most `CHAIN_CHUNK_LINKS`, for a validator that catches up; none for `IGNORED_SECONDS` after it asks for the same links twice. |
+| `/ignore-vote` | validator | A request to vote on whether validators stop or start being counted, from the leader or, when it is named, the next in the ring; `refused` is what they said no to. |
 | `/proof-of-ignore-vote` | validator | The proof of a vote that passed; this validator applies it to its own table. Taken also while this validator does not count itself. |
-| `/no-answer-report` | validator | A report that validators gave no answer, or refused while they fail the health check; the receiver starts the vote if it may. |
+| `/no-answer-report` | validator | A report that validators gave no answer, or said no and fail the health check, or with `refused` pass it and said no; the receiver starts the vote if it may. |
 | `/join-request` | member | A joiner asks the leader to be counted and is answered its state; a validator that is not the leader answers who is. |
 | `/held-rows` | member | A page of one holding table, for the joiner that this leader holds its rounds for. |
 | `/ready` | member | The joiner says that it is done; the leader ends the hold when the joiner's chain end is its own. |
-| `/tables-rows` | validator | A page of one holding table as it would be at a tables check's cut, for a validator that catches up its tables. |
+| `/tables-rows` | validator | A page of one holding table as it would be at a tables check's cut, for a validator that catches up its tables; for one check per asker in `IGNORED_SECONDS`. |
 
 ## Tables
 
@@ -284,7 +290,7 @@ The routes that other validators call. `/chain-links` is answered by `garlic-cha
 | `masterpod_reports` | one waiting transfer that this validator has told the masterpod about; never changed or deleted. |
 | `daddy` | one write to one of the five holding tables or their two child tables; the seven are derived from it by a trigger; never changed or deleted. |
 
-The five tables `pending`, `locked_transactions`, `assisted_transfers`, `escrow_transfers` and `fund_proposals` are the **holding tables**: a transaction waits in one of them until a leader round writes it. They share a shape: `transaction_id` is the primary key, `account_id` is unique (one outstanding transaction per account), `og_transaction` holds the submission as received, and `approved` turns true once every validator accepted it. A transaction whose transaction id or account id is found in any holding table, or whose transaction id is on the chain, is refused. `src/held-transactions/held-transactions.js` is the registry of the five, so one code path stores, finds and approves in all of them. A row that is still unapproved `UNAPPROVED_AGE_LIMIT_SECONDS` after it was stored is dropped by the validator that holds it, a plain delete, once a minute (`src/held-transactions/unapproved-sweep.js`): an account can send nothing through a validator that holds such a row.
+The five tables `pending`, `locked_transactions`, `assisted_transfers`, `escrow_transfers` and `fund_proposals` are the **holding tables**: a transaction waits in one of them until a leader round writes it. They share a shape: `transaction_id` is the primary key, `account_id` is unique (one outstanding transaction per account), `og_transaction` holds the submission as received, and `approved` turns true once every validator accepted it. A transaction whose transaction id or account id is found in any holding table, or whose transaction id is on the chain, is refused. `src/held-transactions/held-transactions.js` is the registry of the five, so one code path stores, finds and approves in all of them. A row that is still unapproved `UNAPPROVED_AGE_LIMIT_SECONDS` after it was stored is dropped by the validator that holds it, once a minute, by a `left` line of the daddy table that keeps nothing of it (`src/held-transactions/unapproved-sweep.js`): an account can send nothing through a validator that holds such a row. The account of a dropped row goes into that validator's list of the double spend test (`src/votes/double-spend.js`).
 
 The table `garlic_chain` has a balance trigger, `garlic_chain_apply_anos_transfer`, which moves the anos for a list of nine link types: the six transfer types, `transferToFund`, `transferFromFund` and `paymentToFund`. A link of a type that is not on the list is written and moves nothing, so the start checks the list (the part "Running").
 
@@ -319,11 +325,11 @@ Shared values, in `network/testnet.env`. Each of them is required, but for four 
 | `MASTERPOD_URL` | filled in | The masterpod's load balancer, with no path: asked about an account's anoPod and about a payment to the fund, and told of waiting transfers. |
 | `WEB_ORIGIN` | filled in | The wallet's origins for CORS, each with scheme, host and port and no path, with commas between. |
 | `TIMESTAMP_WINDOW_SECONDS` | `120` | How far the time of a signed read may be from this clock, each way; a nonce is kept twice as long. |
-| `VALIDATOR_CALL_TIMEOUT_SECONDS` | `10` | How long a call to another validator waits for its answer; past it, no answer. A vote request waits twice as long. |
+| `VALIDATOR_CALL_TIMEOUT_SECONDS` | `10` | How long a call to another validator waits for its answer; past it, no answer. A vote request waits twice as long, with `refused` three times. |
 | `IGNORE_FLOOR_PERCENT` | `51` | The floor: an ignore vote may not leave fewer counted validators than this percent of the active ones. |
-| `IGNORE_FLOOR_UP_PERCENT` | `68` | The higher floor, for an ignore vote that names a validator that is up and shows a lower break version: the same count against this percent. |
+| `IGNORE_FLOOR_UP_PERCENT` | `68` | The higher floor, for an ignore vote on a validator that is up: on a lower break version, with wrong tables, or saying no though it passes the health check. |
 | `JOIN_HOLD_SECONDS` | `120` | How long a joiner may hold the leader's rounds. |
-| `NO_ANSWER_WAIT_SECONDS` | `60` | How long the validator that took a submission waits for the vote on a peer that was silent, or refused and fails the health check, before it sends once more. |
+| `NO_ANSWER_WAIT_SECONDS` | `60` | How long the validator that took a submission waits for the vote on the peers that it reported, for no answer or for a no, before it sends once more. |
 | `CHAIN_CHUNK_LINKS` | `100` | The most links in one chain chunk. |
 | `HELD_ROWS_PAGE` | `100` | The most rows in one page of held rows. |
 | `UNAPPROVED_AGE_LIMIT_SECONDS` | `300` | How long a held row may stay unapproved before it is dropped; also the age from which an approved waiting transfer is reported to the masterpod. |
@@ -451,8 +457,9 @@ A leader looks before it sends anything
 is the leader and that something waits. Then, before the ready
 announcement, it reads the health of every counted validator, all at
 once. It compares each chain end, the position and the record hash of the
-last link, with its own. All the same: the round goes on, and
-nothing is logged. Otherwise one line, `chain ends differ: <who stands
+last link, with its own. All the same: nothing is logged about the chain
+ends (what the same pages show of the break version and of the tables
+comes last in this part). Otherwise one line, `chain ends differ: <who stands
 where>`, and nothing is written in that pass. Most win: the chain end that
 more than half of the counted validators hold is the network's. The leader
 then does one of four things (`settleChainEnds` in
@@ -476,23 +483,36 @@ validators`. The validators that are behind find it by their self-check
 and catch up. On two real chains a person decides. A validator that was
 voted out because it is behind comes back by its self-check (next
 section). One that is ahead, or on a chain that does not fit, stops and
-waits for a person. The look compares chain ends only. It does
-not compare `leader` and `counted`, as the health check of a vote does. A
+waits for a person. Of the chain and the lead, the look compares chain
+ends only. It does not compare `leader` and `counted`, as the health
+check of a vote does. A
 validator may get its copy of a final declaration a moment after the new
 leader started its round, and still name the old leader. A chain end has
 no such moment. A health page that cannot be read is not held against a
 validator. It is not compared, and it counts for nobody when "more than
-half" is worked out. With nothing else differing there is no line, and the
-round goes on. With something else differing the line ends in `no chain
+half" is worked out. With nothing else differing there is no line about
+the chain ends. With something else differing the line ends in `no chain
 end read from validator N`. The round's own steps meet that validator
 next. A leader with nothing to write does not look. The look runs again
 whenever the round starts again.
 
+With the chain ends level, the leader names two more kinds of validator
+from the same pages, each in one ignore vote before anything is sent
+(`src/validators/chain-ends.js`): those whose page shows a lower break
+version than it asks for, `validator N shows a lower break version than
+this validator asks for, M`, and then those whose tables are off at its own
+last two tables checks, `validator N shows tables that are not the
+network's at two checks in a row`. A vote that passes starts the round
+again without them; otherwise `the round goes on`, with them.
+
 ## Ignoring and joining
 
 A validator that was down gets the links it missed; a validator that does
-not answer, or answers with a refusal while it fails the health check, is
-voted out of the count and back in when it returns; and a validator joins a
+not answer, that fails the health check, or that passes it and still says
+no to a transaction or a follow-up is voted out of the count, and it is
+taken back when it asks, but once: voted out a second time within
+`IGNORED_SECONDS` for saying no or for its tables, it stays out until that
+long after the second vote; and a validator joins a
 running network through its leader. One rule holds for everything: every
 counted validator answers, or the network stops.
 
@@ -506,7 +526,8 @@ answer**: the call does not fail as a whole. That peer's entry says
 carry `noAnswer: true` through (`{ id, approved: false, reason, noAnswer:
 true }`), so a caller can tell no answer from a refusal. One call waits
 twice the timeout: the vote request, since a voter's own check of a silent
-validator takes one timeout before the voter can answer. No call to
+validator takes one timeout before the voter can answer; with `refused` it
+waits three times. No call to
 another validator follows a redirect: a redirect comes back as an answer
 with its own status, read as any other answer is, and nothing is sent to
 the address it names.
@@ -526,10 +547,12 @@ apply at boot sets `ignored` on a row that enters membership while the table
 already has rows (a row new to the table, or one going from inactive to
 active), so a newcomer is not counted anywhere until its include vote; the
 rows of the first apply into an empty table start counted. Membership alone,
-active ignored or not, is enough for the chain chunk read and the join
-messages, which a joiner sends while it is still ignored. `/health` shows
-`ignored`, the ids this validator ignores, and `counted`, whether this
-validator counts itself. A counted validator that gets `validator N is
+active ignored or not, is what the chain chunk read and the join messages
+ask of their sender: a joiner sends them while it is still ignored.
+`/health` shows `ignored`, the ids this validator ignores, `counted`,
+whether this validator counts itself, `breakVersion`, `tookItselfOut` and
+`tables`, the hashes of its last two tables checks (the self-check,
+below). A counted validator that gets `validator N is
 ignored` back from more than half of the peers it sent to stops counting
 itself and joins again. It also checks itself once a minute (the
 self-check, below).
@@ -538,7 +561,9 @@ self-check, below).
 include, naming a list of validators; one table, `ignore_votes`; one set of
 messages (section "Validator-to-validator messages"). The leader starts an
 ignore vote when a validator does not answer, or refuses a call while it
-fails the health check below; when the validator named is the leader
+fails the health check below, or passes that check and said no to what a
+report names in `refused`, or is found by the leader's look before a round
+(the part "The leader round"); when the validator named is the leader
 itself, the next counted validator after it in the ring starts the vote,
 and the proof makes that starter the leader everywhere. The request goes
 to every counted validator except the starter and the named.
@@ -551,33 +576,45 @@ the counted rows minus the named, times 100, at least `IGNORE_FLOOR_PERCENT`
 (51) times the active rows, else `below the floor` (the leader refuses to
 start such a vote too). Then its own check of each named validator: health
 within the timeout, **reachable** when it answered 200 with the voter's own
-tail (`chain.position`, `chain.recordHash`) and leader. An ignore vote
-asks one more question, last: does the validator count itself (`counted`
-in its health)? If not, the reason is `does not count itself`. Without
+tail (`chain.position`, `chain.recordHash`) and leader, with a break
+version that is not lower than the voter asks for and with tables that are
+not off at the voter's own last two tables checks. An ignore vote
+asks one more question, before those two: does the validator count itself
+(`counted` in its health)? If not, the reason is `does not count itself`,
+or `took itself out for its tables` when the page says so. Without
 that question a validator that is up and answers 503 `not counted yet` to
 everything would pass the check and could not be voted out. An include
 vote does not ask it: a joiner does not count itself yet while the others
-vote on it. The vote is yes for ignore when no named validator is
+vote on it. In an ignore vote with `refused`, a voter puts one question
+more to a named validator that passed all of that (`src/votes/refusal.js`):
+it asks the validator for its approval of the thing itself, and one that
+says no again is not reachable. A validator that fails the break version
+or the tables alone, or says no in that way, is **up**: a vote that names
+one has the higher floor, `IGNORE_FLOOR_UP_PERCENT` (68), else `below the
+floor for a validator that is up`. The vote is yes for ignore when no named validator is
 reachable, yes for include when every one is, no otherwise. The starter
 checks each answer as a receipt; the vote
 passed when every voter answered yes. A failed vote is stored by the
 starter with the receipts it got, each result logged; a voter that gave no
 answer to an ignore vote, or refused it, fails it, and one new vote names
-that voter as well, a second time ending it with a line. A passed vote is
+that voter as well, with the same `refused`, a second time ending it with
+a line. A passed vote is
 applied to the starter's own table first, then its proof, the request and
 every receipt, goes to every counted validator, the named of an include
 vote among them (the one POST a validator that is not counted accepts). Each
 receiver checks the proof (the starter and its signature, the request
-inside with every check but the health check, every receipt genuinely
+inside with every check but the health check and the question of a
+refusal, every receipt genuinely
 signed by a counted validator other than the starter and the named, yes,
 no validator twice, no counted validator missing) and applies it in one
 database transaction: ignore sets the flags and, when the named hold its
 leader, makes the starter the leader; include clears the flags and makes
 the starter the leader; the vote's row is stored. A proof already stored
 answers the accepted receipt again. Before starting an ignore vote the
-starter checks each named validator itself: one that answers is dropped
-with `validator N answers; no vote`, and an empty list is nothing. The
-starter's check asks about `counted` too.
+starter checks each named validator itself, as a voter does: one that
+answers is dropped with `validator N answers; no vote`, or in a vote with
+`refused` with what that question found, such as `validator N: says yes to
+transaction <id>; no vote`, and an empty list is nothing.
 
 **The report and the originator's wait.** An originator (a create-account,
 transfer, fund or follow-up endpoint) whose approvals got no answer from
@@ -589,8 +626,12 @@ most `NO_ANSWER_WAIT_SECONDS` (60), until every one of them is ignored;
 then it sends the approval once more to the ones still counted. A second no
 answer is `validator N gave no answer twice` and fails the submission as a
 refusal does; otherwise the own row is marked approved and the proof goes
-to the counted peers (the next paragraph). A refusal from a peer that
-passes the health check is a refusal, and no report is sent. The receiver
+to the counted peers (the next paragraph). A peer that passes the health
+check and said no is named in a second report, which carries `refused`,
+what it said no to, once this validator asks its own break version of the
+others, unless the double spend test or the higher floor speaks against it
+(`settleNoAnswers` in `src/votes/votes.messages.js`); a no that is not
+reported stays a refusal. The receiver
 of a report
 answers `200 {}` at once; if it may start a vote (it is the leader, or the
 ids hold its leader and it is the next in the ring) it runs the vote; if it
@@ -647,6 +688,9 @@ reports' votes and then the leader round.
 **The chain chunk read.** `POST /chain-links` (section "Validator-to-validator
 messages") answers a signed asker, an active row ignored or not, the links
 above a position, ascending, at most `CHAIN_CHUNK_LINKS` (100) at a time.
+An asker that asks for the links after the same position a second time
+within `IGNORED_SECONDS` of the answer gets `400` for that long: the
+answering validator's ignore list (`src/validators/ignore-list.js`).
 
 **The replay** (`src/garlic-chain/replay.service.js`, `replayLinks`) writes a
 chunk as links, not as transactions: one database transaction per chunk,
@@ -681,7 +725,10 @@ position P; wipe the database and start again`, and the pass stops. Behind:
 chunks from the group's validators, lowest id first, one source at a time,
 each replayed, until the own position is the network's; a source that gives
 no answer, an empty chunk or a failed chunk moves to the next source, and
-with none left the pass waits and reads again. At the tail the hashes are
+with none left the pass waits and reads again. A pass in which links came
+that could not be written, or a source refused for its ignore list, gives
+up instead: `catch-up given up: ...`, and it asks no validator for links
+for `IGNORED_SECONDS` and one timeout more. At the tail the hashes are
 compared, then the health is read once more, since the tail may have moved.
 
 **Joining** (`src/validators/join.service.js`). The joiner asks the leader
@@ -695,7 +742,12 @@ leader's tail and asks again), `voting` (tails equal; the include vote
 naming the joiner has started: ask again), `included` (the vote passed and
 the proof went round: the joiner pulls the holding tables and says ready),
 `refused` (the vote failed, with the reason; the hold is over: wait the
-timeout and start over from the catch-up pass). Before asking, the joiner
+timeout and start over from the catch-up pass). Two joiners that the leader
+does not count get no hold and no vote: one that was voted out twice within
+`IGNORED_SECONDS` for saying no or for its tables is answered `ignored`,
+with `until`, and waits until then (`src/votes/coming-back.js`), and one
+whose health page shows a lower break version than the leader asks for is
+answered `refused`. Before asking, the joiner
 takes the leader's ignored list from its health, so its table has the
 network's view. The pull: each of the five holding tables a page at a time
 (`HELD_ROWS_PAGE`, 100), child rows and attachments with the rows; the joiner
@@ -751,11 +803,13 @@ transaction <id>: already on the chain`. And at a join through the leader
 (`included`) it clears the five holding tables and their two child tables
 before it pulls the leader's rows: `cleared held <table> transaction <id>:
 the join takes the leader's rows`. That is how a row the leader no longer
-holds goes, and how a row gets the follow-ups it missed. Both are plain
-deletes with one log line a row, as the sweep of unapproved rows is. They
+holds goes, and how a row gets the follow-ups it missed. Each row goes by
+a `left` line of the daddy table that keeps nothing of it, with one log
+line a row, as in the sweep of unapproved rows. They
 touch the waiting tables only, never the chain, the accounts, the logs or
 the archives. Neither runs while the validator is counted, so neither can
-cross a write.
+cross a write; the catch up of the tables (the self-check, below) takes a
+row out in the same way while it is counted, with the why `notTheNetworks`.
 
 **The self-check** (`src/validators/self-check.js`). A validator that is
 voted out is told nothing. So once a minute a counted
@@ -771,12 +825,23 @@ finding is logged: `self-check: <finding>`. A check that finds one right
 after a check that found one logs
 `self-check: <finding>, twice in a row; joining again`, and the validator
 stops counting itself and runs the loop above. The check does nothing
-while the validator is not counted, nothing while it leads a round, a vote
+while the validator is not counted, but for the wait of one that took
+itself out (below), nothing while it leads a round, a vote
 or a join, nothing without a majority, and nothing when it is ahead of the
 others. The first check runs a minute after the start. The minute is a
 constant in the file, not a setting. A leader whose look before a round
 finds it behind the network joins again at once, without waiting for two
 checks (section "The leader round").
+
+The same look serves the tables check (`src/daddy/tables-check.js`): at
+every full five minutes a validator hashes its seven waiting tables as they
+would be six minutes before and shows the hash on its health page. A
+counted validator whose hash is not the one that more than half show logs
+`self-check: tables differ from the network's at the check of <at>`. Once it
+asks its own break version of the others, it then catches its tables up
+from a validator that shows the network's hash, and at two such checks in a
+row it takes itself out: it stops counting itself, and joins again only
+once the others have voted it out (the top of `src/validators/self-check.js`).
 
 **The same message twice.** An exact repeat of a transaction approval, the
 held row's `og_transaction` equal to the transaction carried, answers the
@@ -935,7 +1000,7 @@ carries the held transaction's id and the follow-up's `attachmentId`.
 payload: {
   attachment:           the follow-up exactly as received ({ payload, signatures })
   type:                 "attachmentApproval"
-  originatingValidator: the id of the validator the signer sent it to
+  originatingValidator: the id of the sending validator: the one the signer sent it to, or one that asks in a vote for a refusal
   transactionId:        the held transaction's id, as the attachment names it
   attachmentId:         the SHA-256 of the attachment's canonical payload, hex
   sentAt:               ISO 8601
@@ -1009,7 +1074,9 @@ signature: { key }
 
 The receiver checks the shape; that `limit` is at most `CHAIN_CHUNK_LINKS`;
 that `validator` is an active row, ignored or not (a joiner is ignored
-while it catches up), whose key verifies the signature; logs `chain links:
+while it catches up), whose key verifies the signature; and that the asker
+is not on its ignore list, else `400 validator N asked for the same links
+twice; no links from validator M until <moment>`. It logs `chain links:
 <n> after <position> for validator <id>` and answers `200` with:
 
 ```
@@ -1042,6 +1109,7 @@ payload: {
   type:         "ignoreVote"
   action:       "ignore" | "include"
   validatorIds: [ id, ... ]   distinct, ascending
+  refused:      { transactionId, attachmentId? }   only in an ignore vote for a refusal: what the named said no to
   voteId:       hex, the SHA-256 of the canonical payload without voteId
   startedBy:    the starter's id
   sentAt:       ISO 8601
@@ -1063,6 +1131,10 @@ payload: {
 }
 signature: { key }
 ```
+
+In a vote with `refused`, a result can also be what the voter's own ask of
+the named validator found, such as `says yes to transaction <id>`
+(`src/votes/refusal.js`).
 
 `POST /proof-of-ignore-vote`, from the starter to every counted validator
 except itself, the named of an include vote among them:
@@ -1090,6 +1162,7 @@ ids or gives no answer:
 payload: {
   type:         "noAnswerReport"
   validatorIds: [ id, ... ]   distinct, ascending
+  refused:      { transactionId, attachmentId? }   only in a report of a refusal: what the named said no to
   reporter:     the reporting validator's id
   sentAt
 }
@@ -1115,8 +1188,9 @@ validator that is not the leader:
 ```
 payload: {
   type:           "joinAnswer"
-  state:          counted | behind | busy | catchUp | voting | included | refused
-  reason:         present with refused
+  state:          counted | behind | busy | catchUp | voting | included | refused | ignored
+  reason:         present with refused and with ignored
+  until:          present with ignored: the moment until which the joiner stays out, ISO 8601
   leader:         the receiver's id
   tailPosition
   tailRecordHash
@@ -1157,6 +1231,10 @@ signature: { key }
 The answer, `200`: `{ payload: { type: "readyAccepted", validatorFrom,
 validatorTo, sentAt }, signature }`; `400 behind` when the tail is not the
 leader's.
+
+`POST /tables-rows`, the read of the tables for one tables check: its
+request and its answer are written out above `sendTablesRows` and
+`receiveTablesRows` in `src/daddy/tables-catch-up.js`.
 
 Every answer above is checked by its asker as a receipt: a `200`, the
 shape, the signature against the registry key of the validator asked,
@@ -1201,13 +1279,15 @@ src/
   held-transactions/    the registry of the five holding tables, the rows that a joiner pulls, the sweep of unapproved rows,
                         the waiting rows of a validator that comes back
   records/              the moves into the logs and the archives
-  daddy/                the daddy table, whose lines the seven waiting tables are derived from, and the tables check
+  daddy/                the daddy table, whose lines the seven waiting tables are derived from, the tables check
+                        and the catch up of the tables
   garlic-chain/         the chain: the write of links, the chunk read, the replay of a chunk and the catch-up pass
   masterpod/            the three calls to the masterpod, and the report of waiting transfers
   reads/                the reads: five for an account about itself, two for the attestors, five public
   validators/           the registry, the messages between validators, the leader round and the look before it,
-                        the proof of acceptance, the joining, the self-check
-  votes/                the ignore and include votes, and the no-answer report
+                        the proof of acceptance, the joining, the self-check, the break version, the ignore list
+  votes/                the ignore and include votes, the no-answer report, the question of a vote for a refusal,
+                        the double spend test's list, and the look before a validator is taken back
 db/
   schema.sql            the whole schema, built from nothing
 network/
@@ -1222,7 +1302,7 @@ docs/                   old papers, frozen: see the last part
 
 In a feature folder the router maps the paths to the handlers, the handlers do HTTP in and out only, the service holds the checks, in order, and the queries file the SQL. A follow-up's kind is one file; `src/assisted-transfers/attestation.js` tells what every kind exports.
 
-Three jobs run on a timer in the process, each once a minute, and the join loop starts with every start (`src/validators/join.service.js`): the sweep of unapproved held rows (`src/held-transactions/unapproved-sweep.js`) and the report of waiting transfers to the masterpod (`src/masterpod/masterpod-reports.js`), both on every validator, counted or not; and the self-check (`src/validators/self-check.js`), which does nothing while the validator is not counted. Three calls go to the masterpod, all from `src/masterpod/masterpod.client.js`, each with a timeout of five seconds: `/get-anos-account`, for a new account and for a stake that needs an appointment; `/check-fund-payment`, before a payment to the fund is taken; and `/report-waiting-transfers`.
+Four jobs run on a timer in the process, and the join loop starts with every start (`src/validators/join.service.js`). Three run once a minute: the sweep of unapproved held rows (`src/held-transactions/unapproved-sweep.js`) and the report of waiting transfers to the masterpod (`src/masterpod/masterpod-reports.js`), both on every validator, counted or not; and the self-check (`src/validators/self-check.js`), which does nothing while the validator is not counted but wait for the vote after it took itself out. The fourth is the tables check (`src/daddy/tables-check.js`), at every full five minutes of the clock. Three calls go to the masterpod, all from `src/masterpod/masterpod.client.js`, each with a timeout of five seconds: `/get-anos-account`, for a new account and for a stake that needs an appointment; `/check-fund-payment`, before a payment to the fund is taken; and `/report-waiting-transfers`.
 
 ## PostgreSQL on the Compute Engine VM
 

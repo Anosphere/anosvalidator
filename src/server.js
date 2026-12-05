@@ -144,7 +144,9 @@ const server = app.listen(env.port, () => {
   // And the self-check (src/validators/self-check.js): every minute, the
   // first time a minute from now, a counted validator compares itself with
   // what most of the others say, and joins again when it is out of step
-  // twice in a row.
+  // twice in a row. It holds its tables against theirs too: off at a
+  // tables check it catches them up, and off at two in a row it takes
+  // itself out and waits for the others' vote.
   startSelfCheck();
   // And the report of waiting transfers to the masterpod
   // (src/masterpod/masterpod-reports.js): once now, then every minute,

@@ -950,12 +950,16 @@ COMMENT ON COLUMN nonces.expires_at IS 'now plus twice TIMESTAMP_WINDOW_SECONDS 
 
 -- ---------------------------------------------------------------------------
 -- ignore_votes: the votes that change who is counted (src/votes/). A vote
--- names validators and goes one of two ways: ignore (they gave no answer)
--- or include (a joiner is back). Every validator stores a passed vote when
+-- names validators and goes one of two ways: ignore (they gave no answer,
+-- fail the health check, or pass it and said no to a transaction or a
+-- follow-up) or include (a joiner is back). Every validator stores a
+-- passed vote when
 -- it applies the proof, which is what sets or clears validators.ignored;
 -- the starter also stores a vote it started and lost, with the receipts it
 -- got. record holds the signed request and every receipt kept, so the
--- change of the count can be checked later. Rows are never deleted. Added
+-- change of the count can be checked later; a leader reads the receipts'
+-- reasons before it takes a validator back (src/votes/coming-back.js).
+-- Rows are never deleted. Added
 -- after the other tables were in use (2026-11-07), so db:setup adds it to
 -- an existing database.
 -- Stand-alone table: no foreign keys.

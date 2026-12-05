@@ -38,7 +38,8 @@ import { signPayload, verifyPayloadSignature } from './validators.signing.js';
  * postToValidators (validators.client.js), then the one thing every send
  * watches for: more than half of the peers answering that this validator
  * is ignored means the network does not count it any more
- * (join.service.js noticeIgnoredAnswers). The vote sends use it too.
+ * (join.service.js noticeIgnoredAnswers). The vote sends use it too; an
+ * approval send with `direct` does not.
  */
 export async function postToPeers(peers, path, body, options) {
   const answers = await postToValidators(peers, path, body, options);

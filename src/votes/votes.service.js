@@ -133,7 +133,8 @@ async function checkNamed(row, { action, refused }) {
 
 /**
  * The checks every vote request gets, on the voter and, through the proof,
- * on every validator that applies it (every check but the health check),
+ * on every validator that applies it (every check but the health check and
+ * the question of a refusal, which are checkNamed),
  * in order: the shape; startedBy is a counted validator whose key verifies
  * the signature; voteId is the hash of the payload without it; the starter
  * rule: startedBy is the leader per this validator's own table, or, when
@@ -215,7 +216,8 @@ async function aboveFloor(count, percent = env.network.ignoreFloorPercent) {
  * voteId already stored answers the accepted receipt again, applying
  * nothing; startedBy is a counted validator whose key verifies the
  * signature; the request inside is this vote's, started by startedBy, and
- * passes every check of checkRequest but the health check (this validator
+ * passes every check of checkRequest, which leaves out the health check
+ * and the question of a refusal (this validator
  * named in an include vote is allowed, since that is the one proof a
  * validator that is not counted accepts); every receipt is a vote from a
  * counted validator other than startedBy and the named, genuinely signed,
@@ -332,8 +334,9 @@ async function applyProof(request, receipts) {
  * answered yes. Otherwise it failed: the row is stored with outcome failed
  * and the receipts got, each result logged. A voter that gave no answer to
  * an ignore vote, or refused it, fails it, and one new vote names that
- * voter as well (one that passes this validator's own check is dropped from
- * it again, as above); a second time ends it with a line. A passed vote is
+ * voter as well, with the same `refused` (one that passes this validator's
+ * own check is dropped from it again, as above); a second time ends it
+ * with a line. A passed vote is
  * applied to the own table first (applyProof), then the proof goes to every
  * counted validator except this one, the named of an include vote now among
  * them. Resolves with { passed: true } or { passed: false, reason }.

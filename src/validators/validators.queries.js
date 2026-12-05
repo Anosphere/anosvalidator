@@ -11,8 +11,9 @@ import { query } from '../db/pool.js';
  * only by the proof of an ignore or include vote (src/votes/). A validator
  * is counted when it is active and not ignored: messages go to the counted
  * peers and are accepted from counted validators. Membership alone (active,
- * ignored or not) is enough for the chain chunk read, the join request, the
- * held rows and ready, which a joiner sends while it is still ignored. A
+ * ignored or not) is what the chain chunk read, the join request, the held
+ * rows and ready ask of their sender: a joiner sends them while it is
+ * still ignored. A
  * removed validator keeps its row, inactive, so its old signatures can
  * still be verified.
  *

@@ -178,10 +178,12 @@ export const env = Object.freeze({
   // variable: the timeout of every call, in seconds; the floor an ignore
   // vote may not take the counted validators below, a percent of the
   // active rows; the higher floor of an ignore vote that names a validator
-  // that is up, a percent of the active rows too
+  // that is up, a percent of the active rows too, which a validator also
+  // holds before it reports a no and before it takes itself out
   // (src/votes/votes.service.js); how long a joiner may hold the leader's
-  // rounds, in seconds; how long an originator waits for the vote after no
-  // answer, in seconds; how many links a chain chunk carries at most; how
+  // rounds, in seconds; how long an originator waits for the vote on the
+  // validators that it reported, in seconds; how many links a chain chunk
+  // carries at most; how
   // many rows a page of held rows carries at most; the moment from
   // which this code's break version counts, in milliseconds
   // (src/validators/break-version.js); and how long a validator stays

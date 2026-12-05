@@ -9,7 +9,8 @@ import { HELD_TABLE_NAMES } from './held-transactions.js';
  *
  * A transaction is stored in its holding table with approved = false before
  * the approval round, on the originating validator and on every peer that
- * approves it. When one validator refuses, the round ends there: the
+ * approves it. When one validator refuses and is not voted out for it
+ * (src/votes/votes.messages.js settleNoAnswers), the round ends there: the
  * originating validator never sends the proof of acceptance, and nothing
  * tells the others to drop their rows. Those rows would stay for good, and
  * since account_id is unique in every holding table, the account could send

@@ -39,7 +39,8 @@ import { findAssisted, markAssistedSlotApproved, setAssistedSlot } from './assis
  *     attachment } for the stored object with this attachmentId, the last
  *     being the object itself (attachments/stored-attachments.js), or null;
  *   markApproved(transactionId, ref): true when a row changed;
- *   onAccepted(transactionId, ref): the kind's effect once approved here.
+ *   onAccepted(transactionId, ref, signedAt): the kind's effect once
+ *     approved here; signedAt is the follow-up's own date.
  */
 
 /** The two slots an attestation may land in, in order. */

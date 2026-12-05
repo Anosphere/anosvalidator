@@ -452,7 +452,8 @@ function mostNamedList(lists) {
  *      CHAIN_CHUNK_LINKS and what is missing), replayed, until the own
  *      position is P; a source that gives no answer, an empty chunk or a
  *      failed chunk moves to the next source, and with none left step 1
- *      again after the wait. At P the hashes are compared as above, then
+ *      again after the wait, or after the longer one of step 3. At P the
+ *      hashes are compared as above, then
  *      step 1 again, since the tail may have moved, until caught up.
  *   3. The give-up moment. When every source was asked and the own
  *      position is still below P, and at least one of them sent links
