@@ -14,6 +14,7 @@ import { lockedTransferCancel } from '../locked-transactions/locked-transfer-can
 import { findStake } from '../stakes/stakes.queries.js';
 import { findAccount } from '../transfer/transfer.queries.js';
 import { isObject } from '../util/is-object.js';
+import { noteContested } from '../votes/double-spend.js';
 import { settleNoAnswers } from '../votes/votes.messages.js';
 import { proveAcceptance } from '../validators/acceptance.js';
 import {
@@ -110,12 +111,17 @@ export async function receiveAttachment(body, kinds) {
   const stored = await kind.store(transactionId, body, context);
   if (!stored.stored) return { ok: false, reason: stored.reason };
 
-  // No answer from a peer, or a refusal from one that fails the health
-  // check: the report, the wait, the one re-send (src/votes/votes.messages.js
-  // settleNoAnswers); any other refusal is a refusal.
+  // No answer from a peer, or a refusal: the reports, the wait, the one
+  // re-send (src/votes/votes.messages.js settleNoAnswers). A refusal that
+  // is not reported there is a refusal. The double spend test of a
+  // follow-up looks up the transaction it attaches to.
   const approvals = await settleNoAnswers(
     await sendAttachmentApproval({ attachment: body, transactionId, attachmentId }),
     (peers) => sendAttachmentApproval({ attachment: body, transactionId, attachmentId, peers }),
+    {
+      refused: { transactionId: transactionId.toString('hex'), attachmentId: attachmentId.toString('hex') },
+      contested: transactionId,
+    },
   );
   const outcome = { ok: true, transactionId: body.payload.transactionId, approvals };
   if (!approvals.every((approval) => approval.approved)) {
@@ -157,6 +163,10 @@ export async function receiveAttachment(body, kinds) {
  *      ran (verifyAttachment, any of the nine kinds), against this
  *      validator's own database, and transactionId is the one it names;
  *   5. the kind stores it here, approved = false.
+ * A follow-up that is refused by its kind's own checks in 4, or in 5
+ * because its place was taken, puts its transaction's id into the list of
+ * the double spend test (src/votes/double-spend.js): another follow-up of
+ * that transaction may be in its way here.
  * Returns { ok: true, receipt } with the signed attachment approved receipt
  * to answer with, or { ok: false, reason }.
  */
@@ -193,14 +203,20 @@ export async function receiveAttachmentApproval(body) {
 
   // 4. The follow-up itself, same checks as the originating validator.
   const verified = await verifyAttachment(payload.attachment, KINDS);
-  if (!verified.ok) return { ok: false, reason: `attachment: ${verified.reason}` };
+  if (!verified.ok) {
+    if (verified.byKind) noteContested(verified.transactionId);
+    return { ok: false, reason: `attachment: ${verified.reason}` };
+  }
   if (!digestMatches(payload.transactionId, verified.transactionId)) {
     return { ok: false, reason: 'payload.transactionId is not the transaction payload.attachment names' };
   }
 
   // 5. Store it, exactly as the originating validator did.
   const stored = await verified.kind.store(verified.transactionId, payload.attachment, verified.context);
-  if (!stored.stored) return { ok: false, reason: `attachment: ${stored.reason}` };
+  if (!stored.stored) {
+    noteContested(verified.transactionId);
+    return { ok: false, reason: `attachment: ${stored.reason}` };
+  }
 
   return {
     ok: true,
@@ -324,7 +340,9 @@ export async function receiveProofOfAttachmentAcceptance(body) {
  * stake; the kind's own checks against the row. Returns
  * { ok: true, kind, transactionId, attachmentId, context } with the ids as
  * 32-byte Buffers and the context ({ row, signerId, stake }) the kind's
- * store takes, or { ok: false, reason }.
+ * store takes, or { ok: false, reason }. A refusal by the kind's own
+ * checks also carries `byKind: true` and the transaction's id, for the
+ * list of the double spend test (receiveAttachmentApproval).
  */
 async function verifyAttachment(body, kinds) {
   const checked = await checkAttachmentSignatures(body, kinds);
@@ -348,7 +366,7 @@ async function verifyAttachment(body, kinds) {
   // The kind's own checks.
   const context = { row, signerId, stake };
   const own = await kind.verify(payload, context);
-  if (own) return { ok: false, reason: own };
+  if (own) return { ok: false, reason: own, byKind: true, transactionId };
 
   return { ok: true, kind, transactionId, attachmentId: canonicalHash(payload), context };
 }
@@ -387,9 +405,11 @@ export async function checkAttachmentSignatures(body, kinds) {
  * Finds the stored follow-up with this attachmentId for this transaction:
  * the holding table that has the transaction says which kinds to ask, and
  * each kind looks through what it stored (findStored). Returns
- * { kind, approved, ref, signedAt } or null.
+ * { kind, approved, ref, signedAt, attachment }, `attachment` being the
+ * stored follow-up itself, or null. A voter on a validator that said no to
+ * a follow-up sends its own stored copy from here (src/votes/refusal.js).
  */
-async function locateAttachment(transactionId, attachmentId) {
+export async function locateAttachment(transactionId, attachmentId) {
   const held = await findHeld(transactionId);
   if (!held) return null;
   for (const kind of KINDS) {

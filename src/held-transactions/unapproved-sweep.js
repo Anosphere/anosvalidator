@@ -1,6 +1,7 @@
 import { env } from '../config/env.js';
 import { UNAPPROVED, leftBody } from '../daddy/daddy.queries.js';
 import { query } from '../db/pool.js';
+import { noteContested } from '../votes/double-spend.js';
 import { HELD_TABLE_NAMES } from './held-transactions.js';
 
 /**
@@ -44,7 +45,11 @@ let timer = null;
 
 /**
  * One sweep: deletes from each holding table every row older than the
- * limit and still unapproved, and logs one line per row dropped. Resolves
+ * limit and still unapproved, and logs one line per row dropped. The
+ * account of each dropped row goes into the list of the double spend test
+ * (src/votes/double-spend.js): the other validators drop their row of the
+ * same transaction by their own timers, so for up to a minute some of them
+ * still hold it and say no to that account's next transaction. Resolves
  * with the number dropped. A database error is logged, not thrown: the
  * next sweep tries again.
  */
@@ -54,14 +59,21 @@ export async function sweepUnapproved() {
   for (const table of HELD_TABLE_NAMES) {
     try {
       const { rows } = await query(
-        `INSERT INTO daddy (kind, table_name, transaction_id, body)
-         SELECT 'left', '${table}', h.transaction_id, $2::jsonb
-         FROM ${table} h
-         WHERE NOT h.approved AND h.created_at < now() - make_interval(secs => $1)
-         RETURNING transaction_id`,
+        `WITH old AS MATERIALIZED (
+           SELECT h.transaction_id, h.account_id
+           FROM ${table} h
+           WHERE NOT h.approved AND h.created_at < now() - make_interval(secs => $1)
+         ), gone AS (
+           INSERT INTO daddy (kind, table_name, transaction_id, body)
+           SELECT 'left', '${table}', old.transaction_id, $2::jsonb
+           FROM old
+           RETURNING transaction_id
+         )
+         SELECT old.transaction_id, old.account_id FROM old JOIN gone USING (transaction_id)`,
         [limit, JSON.stringify(leftBody(UNAPPROVED))],
       );
       for (const row of rows) {
+        noteContested(row.account_id);
         console.log(`dropped unapproved ${table} transaction ${row.transaction_id.toString('hex')}: older than ${limit} seconds`);
       }
       dropped += rows.length;

@@ -14,6 +14,7 @@ import {
 } from '../validators/validators.queries.js';
 import { findCountedSender, isStopping, releaseBusy, runLeader, takeBusy } from '../validators/validators.service.js';
 import { verifyPayloadSignature } from '../validators/validators.signing.js';
+import { checkRefusal } from './refusal.js';
 import {
   IGNORE,
   INCLUDE,
@@ -29,6 +30,7 @@ import {
   checkNoAnswerReportShape,
   checkProofOfIgnoreVoteShape,
   checkReachable,
+  describeRefused,
   sendIgnoreVote,
   sendProofOfIgnoreVote,
   voteIdOf,
@@ -50,10 +52,18 @@ import { findIgnoreVote, insertIgnoreVote } from './votes.queries.js';
  * other direction, started by the leader for a joiner
  * (validators/join.service.js).
  *
+ * A validator that passes the health check and says no to a transaction or
+ * a follow-up is voted on too. The report that names it and the vote
+ * request carry `refused`, which says what it said no to, and the starter
+ * and each voter then ask one question more of a named validator that
+ * passes their health check (checkNamed, refusal.js).
+ *
  * An ignore vote has a floor, IGNORE_FLOOR_PERCENT, and a higher one,
  * IGNORE_FLOOR_UP_PERCENT, when it names a validator that is up: one that
  * passes every question of the health check but the break version or the
- * tables, which checkReachable marks `up`. The starter and each voter learn that from
+ * tables, which checkReachable marks `up`, or one that passes the health
+ * check and says no to what `refused` names, which checkRefusal marks
+ * `up`. The starter and each voter learn that from
  * their own check of each named validator, so each holds the floor that
  * its own look gives. The request says nothing about it.
  *
@@ -62,15 +72,18 @@ import { findIgnoreVote, insertIgnoreVote } from './votes.queries.js';
  * and the report queue. The messages themselves are votes.messages.js.
  */
 
-/** The report queue: lists of ids reported while a round, a vote or a join held the busy flag. */
+/** The report queue: what was reported while a round, a vote or a join held the busy flag, each { validatorIds, refused }, `refused` undefined for a report that carries none. */
 const queue = [];
 
 /**
  * Handles a vote request from the starter. The checks of checkRequest,
- * then this validator's own check of each named validator (checkReachable;
- * in an ignore vote it also asks whether the validator counts itself).
+ * then this validator's own check of each named validator (checkNamed:
+ * the health check, which in an ignore vote also asks whether the
+ * validator counts itself, and for a request with `refused` the question
+ * of refusal.js).
  * An ignore vote in which that check finds a named validator up (`up`:
- * it fails the break version or the tables alone) has the higher floor,
+ * it fails the break version or the tables alone, or says no to what
+ * `refused` names) has the higher floor,
  * IGNORE_FLOOR_UP_PERCENT: below it the request is refused, `below the
  * floor for a validator that is up`, as checkRequest refuses one below the
  * floor. The vote is yes for ignore when no named validator is reachable,
@@ -82,14 +95,14 @@ export async function receiveIgnoreVote(body) {
   if (!checked.ok) return checked;
   const { payload, named } = checked;
 
-  const checks = await Promise.all(named.map((row) => checkReachable(row, { mustCount: payload.action === IGNORE })));
+  const checks = await Promise.all(named.map((row) => checkNamed(row, payload)));
   if (payload.action === IGNORE && checks.some((check) => check.up) && !(await aboveFloor(named.length, env.network.ignoreFloorUpPercent))) {
     return { ok: false, reason: BELOW_UP_FLOOR };
   }
   const results = {};
   let reachable = 0;
   for (const [i, row] of named.entries()) {
-    results[row.id] = checks[i].reachable ? 'ok' : checks[i].reason;
+    results[row.id] = checks[i].reachable ? (checks[i].result ?? 'ok') : checks[i].reason;
     if (checks[i].reachable) reachable += 1;
   }
   const vote = payload.action === IGNORE ? (reachable === 0 ? YES : NO) : (reachable === named.length ? YES : NO);
@@ -99,6 +112,23 @@ export async function receiveIgnoreVote(body) {
     results,
     receipt: buildIgnoreVoted({ voteId: payload.voteId, vote, results, validatorTo: payload.startedBy }),
   };
+}
+
+/**
+ * This validator's own check of one validator that a vote names (`row`,
+ * its registry row), as the starter makes it before it sends the request
+ * and each voter when the request comes: the health check (checkReachable,
+ * which in an ignore vote also asks whether the validator counts itself).
+ * In an ignore vote with `refused`, a validator that passes the health
+ * check is then asked about what `refused` names (refusal.js
+ * checkRefusal). Returns what those return: { reachable: true } with a
+ * `result` when checkRefusal gave one, or { reachable: false, reason }
+ * with `up` when the validator is up.
+ */
+async function checkNamed(row, { action, refused }) {
+  const check = await checkReachable(row, { mustCount: action === IGNORE });
+  if (!check.reachable || action !== IGNORE || refused === undefined) return check;
+  return checkRefusal(row, refused);
 }
 
 /**
@@ -289,12 +319,15 @@ async function applyProof(request, receipts) {
  * Runs one vote as its starter: `validatorIds` the named validators,
  * `action` ignore or include. For an ignore vote, this validator's own
  * check of each id comes first: an id ignored already, not an active row,
- * or reachable (checkReachable, which here also asks whether the validator
- * counts itself) is dropped with a line (`validator N answers; no vote`),
+ * or reachable (checkNamed: the health check, which here also asks whether
+ * the validator counts itself, and with `refused`, what a report of a
+ * refusal carried, the question of refusal.js) is dropped with a line
+ * (`validator N answers; no vote`, or the line with what that question
+ * found),
  * an empty list is nothing, and the floor is checked
  * before anything is sent: the higher floor, IGNORE_FLOOR_UP_PERCENT, when
  * that check found one of the ids up (`up`), and IGNORE_FLOOR_PERCENT
- * otherwise. Then the request goes to every counted
+ * otherwise. Then the request, with `refused` when there is one, goes to every counted
  * validator except this one and the named; the vote passed when every one
  * answered yes. Otherwise it failed: the row is stored with outcome failed
  * and the receipts got, each result logged. A voter that gave no answer to
@@ -305,7 +338,7 @@ async function applyProof(request, receipts) {
  * counted validator except this one, the named of an include vote now among
  * them. Resolves with { passed: true } or { passed: false, reason }.
  */
-export async function runVote(validatorIds, action, { retried = false } = {}) {
+export async function runVote(validatorIds, action, { retried = false, refused } = {}) {
   let ids = [...new Set(validatorIds)].sort((a, b) => a - b);
   if (action === IGNORE) {
     const ignored = await findIgnoredIds();
@@ -321,9 +354,9 @@ export async function runVote(validatorIds, action, { retried = false } = {}) {
         console.log(`validator ${id} is not an active validator; no vote`);
         continue;
       }
-      const check = await checkReachable(row, { mustCount: true });
+      const check = await checkNamed(row, { action, refused });
       if (check.reachable) {
-        console.log(`validator ${id} answers; no vote`);
+        console.log(check.result ? `validator ${id}: ${check.result}; no vote` : `validator ${id} answers; no vote`);
         continue;
       }
       if (check.up) namesOneThatIsUp = true;
@@ -340,10 +373,10 @@ export async function runVote(validatorIds, action, { retried = false } = {}) {
     }
   }
 
-  const request = buildIgnoreVoteRequest({ action, validatorIds: ids });
+  const request = buildIgnoreVoteRequest({ action, validatorIds: ids, refused });
   const short = shortId(request.payload.voteId);
   const voters = (await findCountedPeers(env.validator.id)).filter((peer) => !ids.includes(peer.id));
-  console.log(`${action} vote ${short} naming validator${plural(ids)} ${ids.join(', ')}: ${voters.length} voter${plural(voters)}`);
+  console.log(`${action} vote ${short} naming validator${plural(ids)} ${ids.join(', ')}${refused ? ` for ${describeRefused(refused)}` : ''}: ${voters.length} voter${plural(voters)}`);
   const answers = await sendIgnoreVote(request, voters);
 
   const receipts = [];
@@ -379,7 +412,7 @@ export async function runVote(validatorIds, action, { retried = false } = {}) {
         console.log(`no vote twice from validator${plural(added)} ${added.join(', ')}; no further vote`);
       } else {
         console.log(`one new vote naming validator${plural(added)} ${added.join(', ')} as well`);
-        return runVote([...ids, ...added], IGNORE, { retried: true });
+        return runVote([...ids, ...added], IGNORE, { retried: true, refused });
       }
     }
     return { passed: false, reason: failure };
@@ -400,8 +433,9 @@ export async function runVote(validatorIds, action, { retried = false } = {}) {
 /**
  * Handles a no-answer report: the shape; `reporter` is a counted validator
  * whose key verifies the signature; every id is an active row. Returns
- * { ok: true, validatorIds, reporter } (the handler answers 200 {} and then
- * calls handleReport) or { ok: false, reason }.
+ * { ok: true, validatorIds, reporter, refused } (the handler answers 200 {}
+ * and then calls handleReport), `refused` being what a report of a refusal
+ * carries and undefined otherwise, or { ok: false, reason }.
  */
 export async function receiveNoAnswerReport(body) {
   const problem = checkNoAnswerReportShape(body);
@@ -415,46 +449,49 @@ export async function receiveNoAnswerReport(body) {
   for (const id of payload.validatorIds) {
     if (!(await findActiveValidator(id))) return { ok: false, reason: `validator ${id} is not an active validator` };
   }
-  return { ok: true, validatorIds: payload.validatorIds, reporter: payload.reporter };
+  return { ok: true, validatorIds: payload.validatorIds, reporter: payload.reporter, refused: payload.refused };
 }
 
 /**
  * What the receiver of a report does after answering: if it may start a
  * vote (it is the leader, or the ids hold its leader and it is the next
- * counted validator in the ring), startVote; otherwise a line and nothing.
+ * counted validator in the ring), startVote, with `refused` when the
+ * report carried it; otherwise a line and nothing.
  */
-export async function handleReport(validatorIds, reporter) {
+export async function handleReport(validatorIds, reporter, refused) {
   const own = env.validator.id;
   const leaderId = await findLeaderId();
   const may = leaderId === own
     || (leaderId !== null && validatorIds.includes(leaderId) && (await findNextCounted(leaderId)) === own);
   const ids = validatorIds.join(', ');
+  const why = refused ? ` for ${describeRefused(refused)}` : '';
   if (!may) {
-    console.log(`report from validator ${reporter} naming validator${plural(validatorIds)} ${ids}: not for this validator (the leader is ${leaderId})`);
+    console.log(`report from validator ${reporter} naming validator${plural(validatorIds)} ${ids}${why}: not for this validator (the leader is ${leaderId})`);
     return;
   }
-  console.log(`report from validator ${reporter} naming validator${plural(validatorIds)} ${ids}`);
-  await startVote(validatorIds);
+  console.log(`report from validator ${reporter} naming validator${plural(validatorIds)} ${ids}${why}`);
+  await startVote(validatorIds, refused);
 }
 
 /**
  * Starts an ignore vote in a busy section of its own (validators.service.js
  * takeBusy): when a round, a vote or a join holds the flag, the ids go
- * into the report queue instead, drained when that section ends. After the
+ * into the report queue instead, with `refused` when the report carried
+ * it, drained when that section ends. After the
  * vote the queue is drained and runLeader called, as at the end of every
  * busy section. Once the process is stopping (validators.service.js
  * isStopping) it does nothing: no vote starts and nothing is queued, so
  * drainReports comes to an end.
  */
-export async function startVote(validatorIds) {
+export async function startVote(validatorIds, refused) {
   if (isStopping()) return;
   if (!takeBusy()) {
-    queue.push(validatorIds);
+    queue.push({ validatorIds, refused });
     console.log(`report naming validator${plural(validatorIds)} ${validatorIds.join(', ')} queued: busy`);
     return;
   }
   try {
-    await runVote(validatorIds, IGNORE);
+    await runVote(validatorIds, IGNORE, { refused });
   } finally {
     releaseBusy();
   }
@@ -465,7 +502,8 @@ export async function startVote(validatorIds) {
 /** Runs the queued reports, one vote each, until the queue is empty. Called by whoever ends a busy section. */
 export async function drainReports() {
   while (queue.length > 0) {
-    await startVote(queue.shift());
+    const { validatorIds, refused } = queue.shift();
+    await startVote(validatorIds, refused);
   }
 }
 

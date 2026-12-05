@@ -35,8 +35,9 @@ import { findAssisted, markAssistedSlotApproved, setAssistedSlot } from './assis
  *     against the held row; a reason or null;
  *   store(transactionId, attachment, context): stores the whole object,
  *     approved = false; { stored: true, ref } or { stored: false, reason };
- *   findStored(transactionId, attachmentId): { approved, ref } for the
- *     stored object with this attachmentId, or null;
+ *   findStored(transactionId, attachmentId): { approved, ref, signedAt,
+ *     attachment } for the stored object with this attachmentId, the last
+ *     being the object itself (attachments/stored-attachments.js), or null;
  *   markApproved(transactionId, ref): true when a row changed;
  *   onAccepted(transactionId, ref): the kind's effect once approved here.
  */

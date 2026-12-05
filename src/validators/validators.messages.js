@@ -29,7 +29,9 @@ import { signPayload, verifyPayloadSignature } from './validators.signing.js';
  * validators.service.js settleRoundAnswers). Since 2026-11-19 the approval
  * sends take that list for one thing more: the approval asked of a
  * validator that is counted by the time of the proof and has given none
- * (acceptance.js bringInLine).
+ * (acceptance.js bringInLine). And for one validator's own ask of a
+ * validator that a vote names for a refusal (src/votes/refusal.js), which
+ * is sent with `direct`.
  */
 
 /**
@@ -68,6 +70,13 @@ export const TRANSACTION_ACCEPTED = 'transactionAccepted';
  * and, since 2026-11-19, the approval asked of a validator that is counted
  * by the time of the proof (acceptance.js bringInLine).
  *
+ * `direct`, optional, sends by postToValidators and not by postToPeers:
+ * for one validator's own ask of a validator that a vote names for a
+ * refusal (src/votes/refusal.js), with the transaction from this
+ * validator's own stored copy. An answer `validator N is ignored` to such
+ * an ask is that validator's answer and no word on whether the network
+ * counts this one.
+ *
  * Receipt shape; the payload is what is signed:
  *
  *   payload: {
@@ -79,7 +88,7 @@ export const TRANSACTION_ACCEPTED = 'transactionAccepted';
  *   }
  *   signature: { key }   hex, by this validator's P-256 key
  */
-export async function sendTransactionApproval({ transaction, transactionId, peers }) {
+export async function sendTransactionApproval({ transaction, transactionId, peers, direct = false }) {
   const payload = {
     transaction,
     type: TRANSACTION_APPROVAL,
@@ -90,7 +99,7 @@ export async function sendTransactionApproval({ transaction, transactionId, peer
   const receipt = { payload, signature: signPayload(payload) };
 
   const targets = peers ?? await findCountedPeers(env.validator.id);
-  const answers = await postToPeers(targets, '/transaction-approval', receipt);
+  const answers = await (direct ? postToValidators : postToPeers)(targets, '/transaction-approval', receipt);
 
   return answers.map((answer, i) => {
     const checked = checkTransactionApproved(answer, { from: targets[i], transactionId });
@@ -359,7 +368,10 @@ export const ATTACHMENT_ACCEPTED = 'attachmentAccepted';
  * validator called, in ascending id order. `peers`, optional, is the list
  * to send to instead of every counted peer: the one re-send after no answer
  * and, since 2026-11-19, the approval asked of a validator that is counted
- * by the time of the proof (acceptance.js bringInLine).
+ * by the time of the proof (acceptance.js bringInLine). `direct`,
+ * optional, is what it is in sendTransactionApproval: one validator's own
+ * ask of a validator that a vote names for a refusal, sent by
+ * postToValidators.
  *
  *   payload: {
  *     attachment:           the follow-up exactly as received ({ payload, signatures })
@@ -371,7 +383,7 @@ export const ATTACHMENT_ACCEPTED = 'attachmentAccepted';
  *   }
  *   signature: { key }
  */
-export async function sendAttachmentApproval({ attachment, transactionId, attachmentId, peers }) {
+export async function sendAttachmentApproval({ attachment, transactionId, attachmentId, peers, direct = false }) {
   const payload = {
     attachment,
     type: ATTACHMENT_APPROVAL,
@@ -383,7 +395,7 @@ export async function sendAttachmentApproval({ attachment, transactionId, attach
   const approval = { payload, signature: signPayload(payload) };
 
   const targets = peers ?? await findCountedPeers(env.validator.id);
-  const answers = await postToPeers(targets, '/attachment-approval', approval);
+  const answers = await (direct ? postToValidators : postToPeers)(targets, '/attachment-approval', approval);
 
   return answers.map((answer, i) => {
     const checked = checkAttachmentAnswer(answer, ATTACHMENT_APPROVED, { from: targets[i], transactionId, attachmentId });

@@ -13,11 +13,12 @@ import {
   verifyPaymentToFund,
   verifyTransferToFund,
 } from '../fund/fund.service.js';
-import { HELD_TABLES, PENDING, findHeld } from '../held-transactions/held-transactions.js';
+import { HELD_TABLES, PENDING, findHeld, isHeldConflict } from '../held-transactions/held-transactions.js';
 import { findDueIds } from '../locked-transactions/locked-transactions.queries.js';
 import { findApprovedIds } from '../pending/pending.queries.js';
 import { isTransferType, verifyAnosTransfer } from '../transfer/transfer.service.js';
 import { isObject } from '../util/is-object.js';
+import { noteContested } from '../votes/double-spend.js';
 import { IGNORE } from '../votes/votes.messages.js';
 import { drainReports, runVote } from '../votes/votes.service.js';
 import { LEADER_APART, LEADER_BEHIND, LEVEL, OTHERS_DIFFER, lookAtChainEnds } from './chain-ends.js';
@@ -95,6 +96,9 @@ export async function findCountedSender(id, field) {
  *      table the check named (heldIn, through the registry in
  *      held-transactions.js), approved = false, exactly as the originating
  *      validator stored it.
+ * A transaction that is refused in 3 or in 5 because a holding table
+ * already holds a row with its id or for its account puts that account
+ * into the list of the double spend test (src/votes/double-spend.js).
  *
  * Returns { ok: true, receipt } with the signed transaction approved receipt
  * to answer with (validators.messages.js), or { ok: false, reason }.
@@ -124,7 +128,14 @@ export async function receiveTransactionApproval(body) {
 
   // 3. The transaction itself, same checks as the originating validator.
   const transaction = await verifyTransaction(payload.transaction);
-  if (!transaction.ok) return { ok: false, reason: `transaction: ${transaction.reason}` };
+  if (!transaction.ok) {
+    // Refused because a holding table already holds a row with its id or
+    // for its account: the account goes into the list of the double spend
+    // test (src/votes/double-spend.js). The checks before that one have
+    // passed by then, so the id decodes and the signatures are the account's.
+    if (isHeldConflict(transaction.reason)) noteContested(decodeDigest(payload.transaction.payload.accountId));
+    return { ok: false, reason: `transaction: ${transaction.reason}` };
+  }
 
   // 4. The receipt talks about the transaction it carries.
   if (!digestMatches(payload.transactionId, transaction.transactionId)) {
@@ -132,10 +143,12 @@ export async function receiveTransactionApproval(body) {
   }
 
   // 5. Store it, in the holding table the check named. The constraints are
-  // the backstop for a race, as on the originating validator.
+  // the backstop for a race, as on the originating validator; a row that
+  // lost such a race puts its account into the same list.
   const table = HELD_TABLES[transaction.heldIn];
   const stored = await table.insert({ ...transaction, ogTransaction: payload.transaction });
   if (!stored.inserted) {
+    noteContested(transaction.accountId);
     return { ok: false, reason: `transaction: ${table.conflictReasons[stored.conflict]}` };
   }
 
