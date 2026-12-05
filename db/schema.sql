@@ -1060,9 +1060,12 @@ COMMENT ON COLUMN masterpod_reports.created_at     IS 'When the masterpod answer
 --                      (src/daddy/tables-check.js). With a child table as
 --                      table_name, the child rows of that transaction are
 --                      deleted alone.
---   copied             a row taken from the leader at a join is inserted
---                      with every column as received, and its child rows.
---                      body: row, children.
+--   copied             a row taken from another validator is inserted
+--                      with every column as received, and its child rows:
+--                      from the leader at a join, or from a validator
+--                      that shows the network's hash at a catch up of the
+--                      tables (src/daddy/tables-catch-up.js). body: row,
+--                      children.
 --   carriedOver        a row that was in its table before the table had
 --                      lines. The trigger changes nothing for it. body:
 --                      row, children.

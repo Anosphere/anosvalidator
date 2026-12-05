@@ -30,8 +30,9 @@ export async function checkDatabase() {
  * recordHash } (garlic-chain.queries.js findTailRow), the leader's id or
  * null, and the ids this validator ignores, ascending
  * (validators.queries.js); `counted`, the in-memory flag of
- * join.service.js; and `tables`, the hashes of this validator's last two
- * tables checks, newest first, each { at, hash }, empty before its first
+ * join.service.js; and `tables`, the hashes of the tables checks this
+ * validator stands for, at most its last two, newest first, each
+ * { at, hash }, empty before its first and while it does not count itself
  * (src/daddy/tables-check.js). The three table reads are null when the
  * database cannot be read, which the status already says.
  */

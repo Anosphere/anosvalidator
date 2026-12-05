@@ -3,7 +3,8 @@ import { canonicalHash } from '../crypto/canonical.js';
 import { decodeDigest, digestMatches } from '../crypto/hash.js';
 import { findTailRow } from '../garlic-chain/garlic-chain.queries.js';
 import { isObject } from '../util/is-object.js';
-import { askedBreakVersion, breakVersionOf } from '../validators/break-version.js';
+import { tablesOffTwice } from '../daddy/tables-check.js';
+import { BREAK_VERSION, askedBreakVersion, breakVersionOf } from '../validators/break-version.js';
 import { isCounted } from '../validators/join.service.js';
 import { getHealth, postToValidators } from '../validators/validators.client.js';
 import { postToPeers } from '../validators/validators.messages.js';
@@ -301,8 +302,9 @@ async function postReport(report, target) {
  * This validator's own check of another validator (a registry row): its
  * health within the timeout (validators.client.js getHealth), reachable
  * when it answered 200 with chain.position, chain.recordHash and leader
- * equal to this validator's own, and with a break version that is not
- * lower than the one this validator asks for. Returns { reachable: true }
+ * equal to this validator's own, with a break version that is not lower
+ * than the one this validator asks for, and with tables that are not off
+ * at two checks in a row. Returns { reachable: true }
  * or { reachable: false, reason }. The voters and the starter of a vote
  * use it (votes.service.js), and an originator on a peer that refused
  * (settleNoAnswers).
@@ -316,15 +318,26 @@ async function postReport(report, target) {
  * leaves it false: a joiner does not count itself yet while the others
  * vote on it. The reason is `does not count itself`.
  *
- * The break version is asked last, in every use
+ * The break version is asked after those, in every use
  * (src/validators/break-version.js). A page that shows a lower number than
  * this validator asks for is not reachable, and a page that shows none
  * counts as 0: the reason is `shows break version N, own M`, and `up:
- * true` stands beside it. Asked last, that mark says that the validator is
- * up: it passes every other question. An ignore vote that names such a
+ * true` stands beside it. Asked after the others, that mark says that the
+ * validator is up: it answers, stands at this validator's chain end, names
+ * its leader and counts itself. An ignore vote that names such a
  * validator has the higher floor (votes.service.js). In an include vote
  * the question keeps a validator on a lower break version out until it has
  * pulled.
+ *
+ * The tables are asked last, once this validator asks its own break
+ * version of the others (src/daddy/tables-check.js tablesOffTwice). A
+ * page that shows, at each of this validator's own last two tables
+ * checks, a hash that is not this validator's own is not reachable: the
+ * reason is `tables differ at the checks of A and B`, and `up: true`
+ * stands beside it, since such a validator is up too. A validator that
+ * does not stand for two checks in a row itself does not ask. One that
+ * does not count itself shows no hashes, so the question keeps no joiner
+ * out.
  */
 export async function checkReachable(validator, { mustCount = false } = {}) {
   const answer = await getHealth(validator);
@@ -343,6 +356,10 @@ export async function checkReachable(validator, { mustCount = false } = {}) {
   const asked = askedBreakVersion();
   const shown = breakVersionOf(body);
   if (shown < asked) return { reachable: false, reason: `shows break version ${shown}, own ${asked}`, up: true };
+  if (asked === BREAK_VERSION) {
+    const off = tablesOffTwice(body.tables);
+    if (off !== null) return { reachable: false, reason: `tables differ at the checks of ${off[0]} and ${off[1]}`, up: true };
+  }
   return { reachable: true };
 }
 

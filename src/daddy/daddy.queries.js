@@ -26,14 +26,17 @@ export const CARRIED_OVER = 'carriedOver';
  * Why a row leaves with no record of it in logs or archives, as a `left`
  * line's body.why holds it: UNAPPROVED (the sweep of a row that was never
  * approved), ALREADY_ON_CHAIN and CLEARED (the two deletes of a validator
- * that comes back, src/held-transactions/written-rows.js). A row that
- * leaves for logs or archives carries that move's outcome
- * (src/records/records.queries.js), and a pending or locked row that a
- * round wrote carries `written`.
+ * that comes back, src/held-transactions/written-rows.js), and
+ * NOT_THE_NETWORKS (a row that a validator takes out at a catch up of its
+ * tables, because the network does not hold it or holds it otherwise,
+ * tables-catch-up.js). A row that leaves for logs or archives carries that
+ * move's outcome (src/records/records.queries.js), and a pending or locked
+ * row that a round wrote carries `written`.
  */
 export const UNAPPROVED = 'unapproved';
 export const ALREADY_ON_CHAIN = 'alreadyOnChain';
 export const CLEARED = 'cleared';
+export const NOT_THE_NETWORKS = 'notTheNetworks';
 
 /**
  * Appends one line and resolves with true when it was kept. The trigger
@@ -143,12 +146,13 @@ export async function carryOverHeldRows() {
  * inside one database transaction that sees one moment: every row of the
  * five holding tables, and every row that left with a moment after
  * `cutIso` (a moment as lineMoment writes it) and was kept in its line.
- * Resolves with one { table, row, children, accountType } per row, the
- * rows that are in their tables first, then the kept ones by line. `row`
- * and each of `children` are the database's own JSON of a row (to_jsonb):
- * the columns by their names, bytes as \x and hex, a time as ISO 8601.
- * `accountType` is the type of the row's account, null when the accounts
- * table has none.
+ * Resolves with one { table, row, children, accountType, gone } per row,
+ * the rows that are in their tables first, then the kept ones by line.
+ * `row` and each of `children` are the database's own JSON of a row
+ * (to_jsonb): the columns by their names, bytes as \x and hex, a time as
+ * ISO 8601. `accountType` is the type of the row's account, null when the
+ * accounts table has none. `gone` is true for a kept row: it has left its
+ * table.
  */
 export async function findRowsForCheck(client, cutIso) {
   const found = [];
@@ -159,7 +163,7 @@ export async function findRowsForCheck(client, cutIso) {
        FROM ${table} t LEFT JOIN accounts a ON a.account_id = t.account_id`,
     );
     for (const row of rows) {
-      found.push({ table, row: row.row, children: row.children, accountType: row.account_type });
+      found.push({ table, row: row.row, children: row.children, accountType: row.account_type, gone: false });
     }
   }
   const { rows } = await client.query(
@@ -171,7 +175,56 @@ export async function findRowsForCheck(client, cutIso) {
     [cutIso],
   );
   for (const row of rows) {
-    found.push({ table: row.table_name, row: row.body.row, children: row.body.children ?? [], accountType: row.account_type });
+    found.push({ table: row.table_name, row: row.body.row, children: row.body.children ?? [], accountType: row.account_type, gone: true });
   }
   return found;
+}
+
+/**
+ * One page of one holding table as the tables check reads it, for a
+ * validator that catches up its tables (tables-catch-up.js): the rows of
+ * `table` with a transaction id above `afterTransactionId` (a Buffer, or
+ * null for the first page), by transaction id, at most `limit`. They are
+ * the rows that are in the table, and the rows that left it with a moment
+ * after `cutIso` (a moment as lineMoment writes it) and were kept in
+ * their line; a transaction once, the row in its table before a kept one,
+ * and of two kept ones the earlier line. Resolves with one { table, row,
+ * children, accountType, gone } per row, as findRowsForCheck gives them.
+ */
+export async function findRowsPage(table, cutIso, afterTransactionId, limit) {
+  const holding = HOLDING_TABLES.find((entry) => entry.table === table);
+  if (!holding) throw new Error(`${table} is not a holding table`);
+  const children = holding.child ? childRows(holding.child, 't') : `'[]'::jsonb`;
+  const { rows } = await query(
+    `SELECT DISTINCT ON (u.transaction_id) u.row, u.children, u.gone, a.type AS account_type
+     FROM (
+       SELECT t.transaction_id, to_jsonb(t) AS row, ${children} AS children, false AS gone, 0::bigint AS line
+       FROM ${table} t
+       WHERE ($2::bytea IS NULL OR t.transaction_id > $2)
+       UNION ALL
+       SELECT d.transaction_id, d.body->'row', coalesce(d.body->'children', '[]'::jsonb), true, d.line
+       FROM daddy d
+       WHERE d.kind = 'left' AND d.table_name = $1 AND d.body ? 'row' AND d.body->>'at' > $3
+         AND ($2::bytea IS NULL OR d.transaction_id > $2)
+     ) u
+     LEFT JOIN accounts a ON a.account_id = decode(substr(u.row->>'account_id', 3), 'hex')
+     ORDER BY u.transaction_id, u.gone, u.line
+     LIMIT $4`,
+    [table, afterTransactionId, cutIso, limit],
+  );
+  return rows.map((row) => ({ table, row: row.row, children: row.children, accountType: row.account_type, gone: row.gone }));
+}
+
+/**
+ * Which of `transactionIds` (Buffers of 32 raw bytes) the own garlic chain
+ * holds, as a Set of hex ids. A catch up of the tables puts no row in
+ * whose transaction is written already (tables-catch-up.js).
+ */
+export async function findOnChain(transactionIds) {
+  if (transactionIds.length === 0) return new Set();
+  const { rows } = await query(
+    'SELECT DISTINCT transaction_id FROM garlic_chain WHERE transaction_id = ANY($1::bytea[])',
+    [transactionIds],
+  );
+  return new Set(rows.map((row) => row.transaction_id.toString('hex')));
 }

@@ -353,8 +353,9 @@ export async function adoptIgnoredList(ids, source) {
  * name (null when there is none: a member on another registry cannot know
  * a row it lacks), the group's validators lowest id first, `tables` (what
  * each kept answer of a validator that counts itself shows of its tables
- * checks, src/daddy/tables-check.js: one list a validator, empty for one
- * that shows none), and the counts; or { majority: false, answered, asked }.
+ * checks, src/daddy/tables-check.js: one { id, tables } a validator, the
+ * list empty for one that shows none), and the counts; or
+ * { majority: false, answered, asked }.
  */
 export async function sweepHealth() {
   const peers = await findMemberPeers(env.validator.id);
@@ -392,7 +393,7 @@ export async function sweepHealth() {
     leader: mostNamed(largest.map(({ leader }) => leader)),
     ignored: mostNamedList(largest.filter(({ ignored }) => ignored !== null).map(({ ignored }) => ignored)),
     sources: largest.map(({ peer }) => peer).sort((a, b) => a.id - b.id),
-    tables: kept.filter(({ tables }) => tables !== null).map(({ tables }) => tables),
+    tables: kept.filter(({ tables }) => tables !== null).map(({ peer, tables }) => ({ id: peer.id, tables })),
     answered: kept.length,
     asked: peers.length,
     agreeing: largest.length,

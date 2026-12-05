@@ -258,6 +258,7 @@ The routes that other validators call. `/chain-links` is answered by `garlic-cha
 | `/join-request` | member | A joiner asks the leader to be counted and is answered its state; a validator that is not the leader answers who is. |
 | `/held-rows` | member | A page of one holding table, for the joiner that this leader holds its rounds for. |
 | `/ready` | member | The joiner says that it is done; the leader ends the hold when the joiner's chain end is its own. |
+| `/tables-rows` | validator | A page of one holding table as it would be at a tables check's cut, for a validator that catches up its tables. |
 
 ## Tables
 

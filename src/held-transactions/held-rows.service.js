@@ -35,6 +35,11 @@ import {
  * hex, JSONB as it is, timestamps as ISO 8601, booleans and integers as
  * they are; an escrow row carries `arbitrations` and a proposal row
  * `votes`, each child row every column the same way.
+ *
+ * A validator that catches up its tables is given rows by another
+ * validator too (src/daddy/tables-catch-up.js), in the form the tables
+ * check reads. It checks each of them here, as a joiner's row is checked
+ * (checkStoredRow), and stores them itself.
  */
 
 /** The column kinds, which decide how a value travels and lands. */
@@ -286,6 +291,63 @@ function toStored(wire, columns) {
           : value;
   }
   return stored;
+}
+
+/**
+ * A row as the database writes it as JSON, back as the wire carries it:
+ * the other way of toStored. A value that has not the stored form of its
+ * kind comes out as it is, and the shape check then refuses it.
+ */
+function fromStored(stored, columns) {
+  const wire = {};
+  for (const [column, kind] of Object.entries(columns)) {
+    const value = stored[column];
+    wire[camel(column)] = value === null || value === undefined ? null
+      : kind === BYTES && typeof value === 'string' && value.startsWith('\\x') ? value.slice(2)
+        : kind === TIME && typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? new Date(value).toISOString()
+          : value;
+  }
+  return wire;
+}
+
+/**
+ * Checks one row of `table` that another validator gave in the form the
+ * tables check reads: `row` the database's own JSON of the row, `children`
+ * that of its child rows (src/daddy/daddy.queries.js findRowsForCheck).
+ * It is what storeHeldRows checks of a row before it stores it: the shape
+ * of every column; the transaction's signature and id checks by its type;
+ * every stored follow-up's signatures, in the slots and the child rows.
+ * Nothing is stored. Resolves with { ok: true } or { ok: false, reason }.
+ */
+export async function checkStoredRow(table, row, children) {
+  const spec = TABLES[table];
+  if (!spec) return { ok: false, reason: `${table} is not a holding table` };
+  if (!isObject(row)) return { ok: false, reason: 'row must be an object' };
+  const wire = fromStored(row, spec.columns);
+  if (spec.children) {
+    if (!Array.isArray(children)) return { ok: false, reason: 'children must be an array' };
+    wire[spec.children.key] = children.map((kid) => (isObject(kid) ? fromStored(kid, spec.children.columns) : kid));
+  }
+  const shape = checkRowShape(wire, spec);
+  if (shape) return { ok: false, reason: shape };
+  const at = `row ${wire.transactionId.slice(0, 8)}`;
+
+  const checked = await checkHeldTransaction(wire.ogTransaction, decodeDigest(wire.transactionId), decodeDigest(wire.accountId));
+  if (!checked.ok) return { ok: false, reason: `${at}: ${checked.reason}` };
+
+  for (const slot of spec.slots) {
+    const object = wire[camel(slot)];
+    if (object === null) continue;
+    const bad = await checkAttachmentSignatures(object, KINDS);
+    if (!bad.ok) return { ok: false, reason: `${at}, ${slot}: ${bad.reason}` };
+  }
+  if (spec.children) {
+    for (const [j, kid] of wire[spec.children.key].entries()) {
+      const bad = await checkAttachmentSignatures(kid.signature, KINDS);
+      if (!bad.ok) return { ok: false, reason: `${at}, ${spec.children.key}[${j}]: ${bad.reason}` };
+    }
+  }
+  return { ok: true };
 }
 
 /** Returns a description of the first structural problem with a wire row of `spec`, or null. */

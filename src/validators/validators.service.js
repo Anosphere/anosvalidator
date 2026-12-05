@@ -418,8 +418,12 @@ const RESTART = Symbol('restart');
  *      break version than this validator asks for, M`, and named in one
  *      ignore vote (votes.service.js runVote, which holds the higher
  *      floor for a validator that is up): passed, the round starts again
- *      without them; not passed, `the round goes on`, with them. The look
- *      runs again whenever the round starts again;
+ *      without them; not passed, `the round goes on`, with them. Then
+ *      the peers whose tables the look found off at two checks in a row
+ *      (src/daddy/tables-check.js) are logged, `validator N shows tables
+ *      that are not the network's at two checks in a row`, and named in
+ *      one ignore vote the same way. The look runs again whenever the
+ *      round starts again;
  *   1. the ready announcement goes to every counted peer; each answers
  *      with its approved pending list (findReadyIds: approved pending
  *      transactions and due locked ones), in id order;
@@ -476,6 +480,20 @@ async function leadRound() {
     if (look.lowerBreakVersion.length > 0) {
       const ids = look.lowerBreakVersion;
       console.log(`validator${ids.length > 1 ? 's' : ''} ${ids.join(', ')} show${ids.length > 1 ? '' : 's'} a lower break version than this validator asks for, ${look.asked}`);
+      if ((await runVote(ids, IGNORE)).passed) {
+        console.log('the round starts again');
+        continue;
+      }
+      console.log('the round goes on');
+    }
+
+    // The validators whose tables the look found off at two checks in a
+    // row (src/daddy/tables-check.js): one ignore vote names them all, as
+    // above. One that has taken itself out by now is voted on as a
+    // validator that does not count itself.
+    if (look.tablesOff.length > 0) {
+      const ids = look.tablesOff;
+      console.log(`validator${ids.length > 1 ? 's' : ''} ${ids.join(', ')} show${ids.length > 1 ? '' : 's'} tables that are not the network's at two checks in a row`);
       if ((await runVote(ids, IGNORE)).passed) {
         console.log('the round starts again');
         continue;

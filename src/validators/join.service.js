@@ -44,7 +44,9 @@ import { signPayload, verifyPayloadSignature } from './validators.signing.js';
  * (noticeIgnoredAnswers). So does one whose self-check finds it out of
  * step with most of the others twice in a row (self-check.js). And so
  * does a leader whose look before a round finds it behind the network, at
- * once (validators.service.js settleChainEnds).
+ * once (validators.service.js settleChainEnds). A validator whose tables
+ * are off at two tables checks in a row clears the flag too, and joins
+ * again only once the others have voted it out (self-check.js).
  */
 
 /** payload.type of the six join messages. */
@@ -85,7 +87,7 @@ export function countedSince() {
   return countedAt;
 }
 
-/** Sets the flag: true once the join loop finds this validator counted, false when its peers refuse it as ignored, its self-check finds it out of step twice in a row (self-check.js), or, as the leader, its look finds it behind the network (validators.service.js settleChainEnds). */
+/** Sets the flag: true once the join loop finds this validator counted, false when its peers refuse it as ignored, its self-check finds it out of step twice in a row or finds its tables off at two tables checks in a row (self-check.js), or, as the leader, its look finds it behind the network (validators.service.js settleChainEnds). */
 export function setCounted(flag) {
   if (flag && !counted) countedAt = Date.now();
   if (!flag) countedAt = null;

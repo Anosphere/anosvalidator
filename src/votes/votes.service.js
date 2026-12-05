@@ -42,7 +42,8 @@ import { findIgnoreVote, insertIgnoreVote } from './votes.queries.js';
  * validator in the ring, when the leader itself is named) starts an ignore
  * vote naming the validators that gave no answer, or that refused and fail
  * the health check, or that its look before a round found at another
- * chain end or on a lower break version (validators/chain-ends.js); every
+ * chain end, on a lower break version or with tables that are off at two
+ * checks in a row (validators/chain-ends.js); every
  * other counted validator checks each named validator's health itself and
  * votes; with every vote yes, a proof carrying every receipt goes round
  * and the named are ignored everywhere. An include vote is the same in the
@@ -51,8 +52,8 @@ import { findIgnoreVote, insertIgnoreVote } from './votes.queries.js';
  *
  * An ignore vote has a floor, IGNORE_FLOOR_PERCENT, and a higher one,
  * IGNORE_FLOOR_UP_PERCENT, when it names a validator that is up: one that
- * passes every question of the health check but the break version, which
- * checkReachable marks `up`. The starter and each voter learn that from
+ * passes every question of the health check but the break version or the
+ * tables, which checkReachable marks `up`. The starter and each voter learn that from
  * their own check of each named validator, so each holds the floor that
  * its own look gives. The request says nothing about it.
  *
@@ -69,7 +70,7 @@ const queue = [];
  * then this validator's own check of each named validator (checkReachable;
  * in an ignore vote it also asks whether the validator counts itself).
  * An ignore vote in which that check finds a named validator up (`up`:
- * it fails the break version alone) has the higher floor,
+ * it fails the break version or the tables alone) has the higher floor,
  * IGNORE_FLOOR_UP_PERCENT: below it the request is refused, `below the
  * floor for a validator that is up`, as checkRequest refuses one below the
  * floor. The vote is yes for ignore when no named validator is reachable,

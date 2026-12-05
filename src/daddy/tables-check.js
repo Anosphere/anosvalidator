@@ -44,7 +44,15 @@ import { CHECK_EVERY_MS, CHECK_LAG_MS } from './moments.js';
  * last began to count itself. Before that it cleared or dropped rows with
  * no date of what took them out (src/held-transactions/written-rows.js),
  * while the others still count those rows as not deleted, so its tables
- * could not be held against theirs.
+ * could not be held against theirs. A check that it made before it last
+ * stopped counting itself is not shown either, and no check at all while
+ * it does not count itself.
+ *
+ * What follows from a hash that is not the network's is the catch up of
+ * the tables (tables-catch-up.js). The self-check starts it at one such
+ * check, and at two such checks in a row the validator takes itself out
+ * (src/validators/self-check.js). A leader and a voter read the same two
+ * checks from a validator's health page (tablesOffTwice below).
  */
 
 const MS_PER_MINUTE = 60_000;
@@ -111,17 +119,11 @@ function rowAsOf(table, row, children, cutMs) {
 }
 
 /**
- * The hash of the seven tables as they would be at `cutMs`, a moment in
- * milliseconds. One read of every row, in a database transaction that sees
- * one moment. Then, table by table in TABLE_ORDER: the rows that are in at
- * the cut, each once (a row that is in its table goes before a kept one of
- * the same transaction, and of two kept ones the earlier line), ordered by
- * the transaction's moment and then by its id; each as RFC 8785 canonical
- * JSON (src/crypto/canonical.js) after the table's name. Resolves with
- * { hash (hex), rows }: the SHA-256 of all of it, and how many rows went
- * into it.
+ * What a check reads, for the cut `cutMs`, a moment in milliseconds: one
+ * read of every row, in a database transaction that sees one moment
+ * (daddy.queries.js findRowsForCheck).
  */
-export async function hashTablesAsOf(cutMs) {
+export async function readTablesAsOf(cutMs) {
   const client = await pool.connect();
   let found;
   try {
@@ -134,9 +136,28 @@ export async function hashTablesAsOf(cutMs) {
   } finally {
     client.release();
   }
+  return found;
+}
 
-  const hash = createHash('sha256');
-  let count = 0;
+/** Whether `entry`, one { row, accountType } as a check reads it, is in the tables as they would be at `cutMs`: its transaction's moment is not after the cut. */
+export function isInAt(entry, cutMs) {
+  return !(rowMoment(entry.row, entry.accountType) > cutMs);
+}
+
+/**
+ * The rows of `found` (what a check reads, or what another validator
+ * answered a catch up with, tables-catch-up.js) that are in the tables as
+ * they would be at `cutMs`, in the order they are hashed. Table by table
+ * in TABLE_ORDER: the rows that are in at the cut, each once (a row that
+ * is in its table goes before a kept one of the same transaction, and of
+ * two kept ones the earlier line), ordered by the transaction's moment and
+ * then by its id. One { table, id, entry, text } each: `id` the
+ * transaction id as the row's JSON carries it, `entry` the entry of
+ * `found`, and `text` the row as it is hashed, RFC 8785 canonical JSON
+ * (src/crypto/canonical.js).
+ */
+export function rowsAsOf(found, cutMs) {
+  const out = [];
   for (const table of TABLE_ORDER) {
     const rows = new Map();
     for (const entry of found) {
@@ -148,20 +169,56 @@ export async function hashTablesAsOf(cutMs) {
       rows.set(id, { id, moment: Number.isNaN(moment) ? -Infinity : moment, entry });
     }
     const ordered = [...rows.values()].sort((a, b) => a.moment - b.moment || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    for (const { entry } of ordered) {
-      hash.update(`${table}\n${canonicalize(rowAsOf(table, entry.row, entry.children, cutMs))}\n`);
-      count += 1;
+    for (const { id, entry } of ordered) {
+      out.push({ table, id, entry, text: canonicalize(rowAsOf(table, entry.row, entry.children, cutMs)) });
     }
   }
-  return { hash: hash.digest('hex'), rows: count };
+  return out;
+}
+
+/** The SHA-256 of `rows` as rowsAsOf gives them, as hex: for each row the table's name, a line end, the row's text and a line end. */
+export function hashOf(rows) {
+  const hash = createHash('sha256');
+  for (const { table, text } of rows) {
+    hash.update(`${table}\n${text}\n`);
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * The hash of the seven tables as they would be at `cutMs`, a moment in
+ * milliseconds: readTablesAsOf, rowsAsOf and hashOf. Resolves with
+ * { hash (hex), rows }: the SHA-256 of all of it, and how many rows went
+ * into it.
+ */
+export async function hashTablesAsOf(cutMs) {
+  const rows = rowsAsOf(await readTablesAsOf(cutMs), cutMs);
+  return { hash: hashOf(rows), rows: rows.length };
 }
 
 /** The hashes of the last two checks, newest first, each { at, hash }: the check's moment as ISO 8601, and the hash as hex. */
 let shown = [];
 
-/** What the health page shows: the last two checks this validator made, newest first; empty before its first. */
+/**
+ * The checks this validator stands for at this moment, newest first: the
+ * last two it made, without any whose cut lies before the moment it last
+ * began to count itself, and none while it does not count itself. After
+ * it came back its tables are not the tables that an older check hashed.
+ */
+function standingChecks() {
+  const since = countedSince();
+  if (!isCounted() || since === null) return [];
+  return shown.filter((entry) => since <= Date.parse(entry.at) - CHECK_LAG_MS);
+}
+
+/** Whether `checks`, newest first, begins with two checks that lie one check apart. */
+function twoInARow(checks) {
+  return checks.length >= 2 && Date.parse(checks[0].at) - Date.parse(checks[1].at) === CHECK_EVERY_MS;
+}
+
+/** What the health page shows: the checks this validator stands for (standingChecks), newest first; empty before its first and while it does not count itself. */
 export function shownTablesHashes() {
-  return shown;
+  return standingChecks();
 }
 
 /**
@@ -213,36 +270,87 @@ export function stopTablesCheck() {
   timer = null;
 }
 
+/**
+ * How the others hold each check that this validator stands for. `others`
+ * is one { id, tables } per counted validator whose health page was read
+ * (src/garlic-chain/replay.service.js sweepHealth; the look before a
+ * round, src/validators/chain-ends.js): its id, and what its page shows
+ * under `tables`. Newest first, one { at, hash, network, count,
+ * validators, sources, off } per check: `hash` is this validator's own;
+ * `network` the hash that more than half of those validators and this one
+ * show for that check, or null when there is none, which is so until that
+ * many validators run this code; `count` how many show it, and
+ * `validators` out of how many, this one among both; `sources` the ids of
+ * the others that show it; `off` whether there is such a hash and this
+ * validator's is another.
+ */
+export function tablesStanding(others) {
+  const validators = others.length + 1;
+  return standingChecks().map((own) => {
+    const holders = new Map([[own.hash, []]]);
+    for (const { id, tables } of others) {
+      const entry = Array.isArray(tables) ? tables.find((e) => isObject(e) && e.at === own.at) : undefined;
+      if (!entry || typeof entry.hash !== 'string') continue;
+      if (!holders.has(entry.hash)) holders.set(entry.hash, []);
+      holders.get(entry.hash).push(id);
+    }
+    let network = null;
+    let count = 0;
+    let sources = [];
+    for (const [hash, ids] of holders) {
+      const held = ids.length + (hash === own.hash ? 1 : 0);
+      if (held * 2 > validators) {
+        network = hash;
+        count = held;
+        sources = ids;
+      }
+    }
+    return { at: own.at, hash: own.hash, network, count, validators, sources, off: network !== null && network !== own.hash };
+  });
+}
+
+/** Whether this validator is off at two checks in a row: `standing`, tablesStanding's answer, begins with two checks that lie one check apart, and it is off at both. */
+export function offAtTwoChecks(standing) {
+  return twoInARow(standing) && standing[0].off && standing[1].off;
+}
+
+/**
+ * Whether a health page's tables are off at two checks in a row, as this
+ * validator sees it. This validator stands for its last two checks, they
+ * lie one check apart, and for each of them the page (`pageTables`, what
+ * it shows under `tables`) shows a hash that is not this validator's own.
+ * Returns the two checks' moments, the older first, or null. A page that
+ * shows no hash for one of the two is not off: a validator that does not
+ * count itself shows none, and neither does one in its first minutes
+ * after a start.
+ */
+export function tablesOffTwice(pageTables) {
+  const own = standingChecks();
+  if (!twoInARow(own)) return null;
+  for (const check of [own[0], own[1]]) {
+    const entry = Array.isArray(pageTables) ? pageTables.find((e) => isObject(e) && e.at === check.at) : undefined;
+    if (!entry || typeof entry.hash !== 'string' || entry.hash === check.hash) return null;
+  }
+  return [own[1].at, own[0].at];
+}
+
 /** The newest check a line of tablesFinding was about (its moment as ISO 8601): a check is told of once, and none older than it after it. */
 let lastTold = null;
 
 /**
- * What the self-check learns from the others' hashes. `others` is one list
- * per counted validator whose health page was read
- * (src/garlic-chain/replay.service.js sweepHealth): what its page shows
- * under `tables`. For each check this validator shows, the newer first:
- * when more than half of those validators and this one show one hash for
- * that check and this validator's is another, the line that says so, once
+ * What the self-check writes about the others' hashes. `others` is what
+ * tablesStanding takes. For each check this validator stands for, the
+ * newer first: when it is off at that check, the line that says so, once
  * for a check. null otherwise: no line while the hashes are the same, and
- * none while no hash is shown by more than half, which is so until that
- * many validators run this code.
+ * none while no hash is shown by more than half.
  */
 export function tablesFinding(others) {
-  const validators = others.length + 1;
-  for (const own of shown) {
-    if (lastTold !== null && own.at <= lastTold) continue;
-    const counts = new Map([[own.hash, 1]]);
-    for (const list of others) {
-      const entry = Array.isArray(list) ? list.find((e) => isObject(e) && e.at === own.at) : undefined;
-      if (entry && typeof entry.hash === 'string') counts.set(entry.hash, (counts.get(entry.hash) ?? 0) + 1);
-    }
-    for (const [hash, count] of counts) {
-      if (count * 2 > validators && hash !== own.hash) {
-        lastTold = own.at;
-        return `tables differ from the network's at the check of ${own.at}: own hash ${own.hash.slice(0, 16)}, `
-          + `the network's ${hash.slice(0, 16)}, shown by ${count} of ${validators} counted validators`;
-      }
-    }
+  for (const check of tablesStanding(others)) {
+    if (lastTold !== null && check.at <= lastTold) continue;
+    if (!check.off) continue;
+    lastTold = check.at;
+    return `tables differ from the network's at the check of ${check.at}: own hash ${check.hash.slice(0, 16)}, `
+      + `the network's ${check.network.slice(0, 16)}, shown by ${check.count} of ${check.validators} counted validators`;
   }
   return null;
 }

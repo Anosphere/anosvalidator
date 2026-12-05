@@ -1,7 +1,8 @@
 import { env } from '../config/env.js';
+import { tablesOffTwice, tablesStanding } from '../daddy/tables-check.js';
 import { ownTail } from '../garlic-chain/replay.service.js';
 import { isObject } from '../util/is-object.js';
-import { askedBreakVersion, breakVersionOf } from './break-version.js';
+import { BREAK_VERSION, askedBreakVersion, breakVersionOf } from './break-version.js';
 import { getHealth } from './validators.client.js';
 import { findCountedPeers } from './validators.queries.js';
 
@@ -64,6 +65,18 @@ import { findCountedPeers } from './validators.queries.js';
  * for. It is no finding of its own. A leader whose look is level names
  * them in one ignore vote before it sends anything (validators.service.js
  * leadRound).
+ *
+ * And the same pages show each validator's last two tables checks
+ * (src/daddy/tables-check.js). The look gives `tablesOff`: the counted
+ * peers that count themselves and whose page shows, at each of this
+ * validator's own last two checks, a hash that is not this validator's
+ * own. Only once this validator asks its own break version of the others,
+ * with no counted peer on a lower one, since a validator on the code of
+ * before would find nothing wrong with those tables and vote no. And only
+ * when this validator's own hash at both checks is the one that more than
+ * half of those validators and this one show: a leader whose own tables
+ * are off names nobody. It is no finding of its own either: a leader
+ * whose look is level names them in one ignore vote too.
  */
 
 /** What a look can find. */
@@ -76,11 +89,13 @@ export const NO_MAJORITY = 'noMajority';
 /**
  * One look: GET /health on every counted peer at once (validators.client.js
  * getHealth), this validator's own chain end (replay.service.js ownTail),
- * and the judgement of judgeChainEnds with three things added to it:
+ * and the judgement of judgeChainEnds with four things added to it:
  * `own`; `asked`, the break version this validator asks for at this look
- * (break-version.js); and `lowerBreakVersion`, the ids, ascending, of the
- * peers whose page carried a chain and shows a lower one. A page that
- * cannot be read is not among them.
+ * (break-version.js); `lowerBreakVersion`, the ids, ascending, of the
+ * peers whose page carried a chain and shows a lower one; and
+ * `tablesOff`, the ids, ascending, of the peers whose tables are off at
+ * two checks in a row (findTablesOff). A page that cannot be read is
+ * among neither.
  */
 export async function lookAtChainEnds() {
   const peers = await findCountedPeers(env.validator.id);
@@ -91,16 +106,33 @@ export async function lookAtChainEnds() {
   const ends = [];
   const unread = [];
   const lowerBreakVersion = [];
+  const pages = [];
   for (const [i, answer] of answers.entries()) {
     const chain = !answer.noAnswer && isObject(answer.body) ? answer.body.chain : null;
     if (isObject(chain) && Number.isInteger(chain.position) && typeof chain.recordHash === 'string') {
       ends.push({ id: peers[i].id, position: chain.position, recordHash: chain.recordHash });
       if (breakVersionOf(answer.body) < asked) lowerBreakVersion.push(peers[i].id);
+      if (answer.body.counted === true) pages.push({ id: peers[i].id, tables: answer.body.tables });
     } else {
       unread.push(peers[i].id);
     }
   }
-  return { ...judgeChainEnds({ ownId: env.validator.id, own, ends, unread }), own, asked, lowerBreakVersion };
+  const tablesOff = asked === BREAK_VERSION && lowerBreakVersion.length === 0 ? findTablesOff(pages) : [];
+  return { ...judgeChainEnds({ ownId: env.validator.id, own, ends, unread }), own, asked, lowerBreakVersion, tablesOff };
+}
+
+/**
+ * The ids, ascending, of the validators among `pages` (one { id, tables }
+ * per counted peer that counts itself and whose page was read) whose
+ * tables are off at two checks in a row, as this validator sees it
+ * (src/daddy/tables-check.js tablesOffTwice). None unless this validator's
+ * own hash at each of its last two checks is the one that more than half
+ * of those validators and this one show.
+ */
+function findTablesOff(pages) {
+  const standing = tablesStanding(pages);
+  if (standing.length < 2 || standing[0].network !== standing[0].hash || standing[1].network !== standing[1].hash) return [];
+  return pages.filter(({ tables }) => tablesOffTwice(tables) !== null).map(({ id }) => id).sort((a, b) => a - b);
 }
 
 /**
