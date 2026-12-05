@@ -29,3 +29,20 @@ export async function findIgnoreVote(voteId) {
   const { rows } = await pool.query('SELECT outcome FROM ignore_votes WHERE vote_id = $1', [voteId]);
   return rows.length === 0 ? null : { outcome: rows[0].outcome };
 }
+
+/**
+ * The passed ignore votes that name validator `id` and that this validator
+ * wrote after `since` (a Date), newest first: each { at, record }, `at` the
+ * moment this validator wrote the row, in milliseconds, and `record` the
+ * stored { request, receipts }. What a leader reads before it takes a
+ * validator back (coming-back.js).
+ */
+export async function findPassedIgnoreVotes(id, since) {
+  const { rows } = await pool.query(
+    `SELECT created_at, record FROM ignore_votes
+     WHERE action = 'ignore' AND outcome = 'passed' AND $1 = ANY (validator_ids) AND created_at > $2
+     ORDER BY created_at DESC`,
+    [id, since],
+  );
+  return rows.map((row) => ({ at: row.created_at.getTime(), record: row.record }));
+}

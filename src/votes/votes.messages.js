@@ -63,6 +63,17 @@ export const ACTIONS = Object.freeze([IGNORE, INCLUDE]);
 export const YES = 'yes';
 export const NO = 'no';
 
+/**
+ * How three of a voter's reasons for a named validator begin: it says no
+ * to a transaction or a follow-up (refusal.js), its tables are off at two
+ * checks in a row, or it took itself out for its tables (checkReachable).
+ * A passed vote whose stored results hold one of them is the kind that
+ * coming-back.js counts.
+ */
+export const SAYS_NO = 'says no to';
+export const TABLES_DIFFER = 'tables differ at the checks of';
+export const TOOK_ITSELF_OUT = 'took itself out for its tables';
+
 /** The vote's id: the SHA-256 of the canonical payload without voteId, as a Buffer. */
 export function voteIdOf(payload) {
   const { voteId, ...rest } = payload;
@@ -352,7 +363,10 @@ async function postReport(report, target) {
  * (runVote), by a voter in an ignore vote (receiveIgnoreVote) and by an
  * originator on a peer that refused (checkRefusers). An include vote
  * leaves it false: a joiner does not count itself yet while the others
- * vote on it. The reason is `does not count itself`.
+ * vote on it. The reason is `does not count itself`, or `took itself out
+ * for its tables` when the page says so with `tookItselfOut`
+ * (src/validators/self-check.js). The vote is the same for both, and
+ * its stored results then say which it was (coming-back.js).
  *
  * The break version is asked after those, in every use
  * (src/validators/break-version.js). A page that shows a lower number than
@@ -363,7 +377,10 @@ async function postReport(report, target) {
  * its leader and counts itself. An ignore vote that names such a
  * validator has the higher floor (votes.service.js). In an include vote
  * the question keeps a validator on a lower break version out until it has
- * pulled.
+ * pulled. A leader asks it of a joiner's page before it holds anything,
+ * and refuses such a joiner with no vote (join.service.js
+ * lowerBreakVersionOf); the vote's own question is left for a page that
+ * the leader could not read.
  *
  * The tables are asked last, once this validator asks its own break
  * version of the others (src/daddy/tables-check.js tablesOffTwice). A
@@ -388,13 +405,15 @@ export async function checkReachable(validator, { mustCount = false } = {}) {
   }
   const leaderId = await findLeaderId();
   if (body.leader !== leaderId) return { reachable: false, reason: `names leader ${body.leader}, own ${leaderId}` };
-  if (mustCount && body.counted !== true) return { reachable: false, reason: 'does not count itself' };
+  if (mustCount && body.counted !== true) {
+    return { reachable: false, reason: body.tookItselfOut === true ? TOOK_ITSELF_OUT : 'does not count itself' };
+  }
   const asked = askedBreakVersion();
   const shown = breakVersionOf(body);
   if (shown < asked) return { reachable: false, reason: `shows break version ${shown}, own ${asked}`, up: true };
   if (asked === BREAK_VERSION) {
     const off = tablesOffTwice(body.tables);
-    if (off !== null) return { reachable: false, reason: `tables differ at the checks of ${off[0]} and ${off[1]}`, up: true };
+    if (off !== null) return { reachable: false, reason: `${TABLES_DIFFER} ${off[0]} and ${off[1]}`, up: true };
   }
   return { reachable: true };
 }

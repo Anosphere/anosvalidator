@@ -9,10 +9,11 @@ import { isObject } from '../util/is-object.js';
  * lower number than the reader asks for fails the reader's health check
  * (src/votes/votes.messages.js checkReachable). So the validators that
  * show a lower number are voted out, in a vote in which they have no vote,
- * and the vote that would take one of them back in fails until it has
- * pulled. A leader looks at every counted validator's number before a
- * round and starts that vote (chain-ends.js, validators.service.js
- * leadRound).
+ * and a leader that one of them asks to be taken back refuses it, with no
+ * hold and no vote, until it has pulled (join.service.js
+ * lowerBreakVersionOf). A leader looks at every counted validator's number
+ * before a round and starts that vote (chain-ends.js,
+ * validators.service.js leadRound).
  *
  * The switch goes by the clock. BREAK_VERSION_FROM in network/testnet.env,
  * the file that every pull brings, names one moment, so every validator

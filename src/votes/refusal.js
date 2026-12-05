@@ -3,7 +3,7 @@ import { decodeDigest } from '../crypto/hash.js';
 import { findHeld } from '../held-transactions/held-transactions.js';
 import { sendAttachmentApproval, sendTransactionApproval } from '../validators/validators.messages.js';
 import { wasContested } from './double-spend.js';
-import { describeRefused } from './votes.messages.js';
+import { SAYS_NO, describeRefused } from './votes.messages.js';
 
 /**
  * The vote on a validator that passes the health check and says no to a
@@ -73,5 +73,5 @@ export async function checkRefusal(validator, refused) {
 
   if (answer.approved) return stays(`says yes to ${what}`);
   if (answer.noAnswer) return stays(`asked for ${what}: ${answer.reason}`);
-  return { reachable: false, reason: `says no to ${what}: ${answer.reason}`, up: true };
+  return { reachable: false, reason: `${SAYS_NO} ${what}: ${answer.reason}`, up: true };
 }

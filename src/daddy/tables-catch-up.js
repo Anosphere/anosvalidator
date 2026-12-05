@@ -3,6 +3,7 @@ import { decodeDigest } from '../crypto/hash.js';
 import { pool } from '../db/pool.js';
 import { HELD_ROW_TABLES, checkStoredRow } from '../held-transactions/held-rows.service.js';
 import { isObject } from '../util/is-object.js';
+import { refuseRows } from '../validators/ignore-list.js';
 import { postToValidators } from '../validators/validators.client.js';
 import { findActiveValidator } from '../validators/validators.queries.js';
 import { signPayload, verifyPayloadSignature } from '../validators/validators.signing.js';
@@ -78,9 +79,12 @@ function idBytes(storedId) {
  * shape; that `limit` is at most HELD_ROWS_PAGE; that `validator` is a
  * counted validator of this validator's own registry, and that the
  * signature verifies against that row's key; that `afterTransactionId` is
- * a SHA-256 digest when it is given; and that `at` is a tables check this
+ * a SHA-256 digest when it is given; that `at` is a tables check this
  * validator shows on its health page, so that it answers only for tables
- * it stands for. Then reads one page of `table` as it would be at that
+ * it stands for; and that this validator has not answered the same
+ * validator's read for another check within IGNORED_SECONDS
+ * (src/validators/ignore-list.js refuseRows). Then reads one page of
+ * `table` as it would be at that
  * check's cut (daddy.queries.js findRowsPage) and answers the rows that
  * are in at the cut. Returns { ok: true, count, receipt } with the signed
  * tables rows list, or { ok: false, reason }.
@@ -119,6 +123,8 @@ export async function receiveTablesRows(body) {
   if (!shownTablesHashes().some((entry) => entry.at === payload.at)) {
     return { ok: false, reason: `this validator shows no tables check of ${payload.at}` };
   }
+  const refusal = refuseRows(payload.validator, payload.at);
+  if (refusal !== null) return { ok: false, reason: refusal };
 
   const cutMs = Date.parse(payload.at) - CHECK_LAG_MS;
   const page = await findRowsPage(payload.table, new Date(cutMs).toISOString(), after, payload.limit);

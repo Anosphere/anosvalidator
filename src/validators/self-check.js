@@ -67,7 +67,11 @@ import { isBusy, runLeader } from './validators.service.js';
  * out comes back: the include vote, and the leader's rows in the place of
  * its own. It does not ask before the vote: a leader answers a validator
  * that it still counts with `counted` and no vote, and the validator
- * would count itself again with the tables it had.
+ * would count itself again with the tables it had. While it waits, its
+ * health page says that it took itself out (hasTakenItselfOut), so the
+ * stored vote says what it was for, and a leader that it then asks counts
+ * that vote (src/votes/coming-back.js): the second time within
+ * IGNORED_SECONDS the leader tells it to stay out.
  *
  * The others are read first and the own tables after, and the look at the
  * others takes time: as long as the slowest health answer, up to the call
@@ -99,6 +103,17 @@ let stayedAt = null;
 
 /** True from the moment this validator took itself out for its tables until it joins again. */
 let tookItselfOut = false;
+
+/**
+ * Whether this validator has taken itself out for its tables and has not
+ * joined again yet, as its health page shows it (`tookItselfOut`,
+ * src/health/health.service.js). A voter that reads it there gives `took
+ * itself out for its tables` as its reason (src/votes/votes.messages.js
+ * checkReachable), so the stored vote says what it was for.
+ */
+export function hasTakenItselfOut() {
+  return tookItselfOut;
+}
 
 /** True while settleTables runs: a catch up can outlast the check's interval. */
 let settlingTables = false;

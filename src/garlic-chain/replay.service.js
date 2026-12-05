@@ -45,7 +45,9 @@ import { findTailRow, insertLink, prepareChainWrite } from './garlic-chain.queri
  *
  * catchUp is the pass the join loop runs (validators/join.service.js): the
  * network's tail from the health of a majority of the members, then chunks
- * from that majority until the own chain reaches and matches it. The pass
+ * from that majority until the own chain reaches and matches it, or until
+ * the pass gives up: one that could write none of the links it was sent
+ * asks nobody for IGNORED_SECONDS (catchUp, step 3). The pass
  * also takes the network's view of who is ignored (adoptIgnoredList): the
  * list the counted members of the majority, on the same registry as this
  * validator, agree on.
@@ -452,6 +454,18 @@ function mostNamedList(lists) {
  *      failed chunk moves to the next source, and with none left step 1
  *      again after the wait. At P the hashes are compared as above, then
  *      step 1 again, since the tail may have moved, until caught up.
+ *   3. The give-up moment. When every source was asked and the own
+ *      position is still below P, and at least one of them sent links
+ *      that could not be written, or refused because this validator is
+ *      on its ignore list (src/validators/ignore-list.js), the pass asks
+ *      no validator for links for IGNORED_SECONDS and one call timeout
+ *      more, with one line, and then starts again at step 1. The call
+ *      timeout is there so that the next request reaches no validator
+ *      before that validator's own IGNORED_SECONDS since its answer are
+ *      over. A pass in which no links came at all waits
+ *      VALIDATOR_CALL_TIMEOUT_SECONDS, as in step 2: it cost nobody
+ *      anything. The wait is in this process's memory, so a restart
+ *      tries at once.
  * Resolves with { caughtUp: true, tail, leader, sources, ... } (the
  * sweep's fields) or { caughtUp: false, ... } when the pass stopped.
  */
@@ -480,6 +494,16 @@ export async function catchUp() {
 
     own = await fetchChainFrom(sources, tail);
     if (own.position < tail.position) {
+      if (own.unwritten > 0) {
+        const until = Date.now() + (env.network.ignoredSeconds + env.network.callTimeoutSeconds) * 1000;
+        console.log(
+          `catch-up given up: ${sources.length} validator${sources.length === 1 ? ' was' : 's were'} asked for the links after position ${own.position}, ` +
+            `and ${own.unwritten} sent links that could not be written or refused to send them again; ` +
+            `this validator asks no validator for links until ${new Date(until).toISOString()}`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, until - Date.now()));
+        continue;
+      }
       await wait();
       continue;
     }
@@ -495,16 +519,21 @@ export async function catchUp() {
  * Chunks from `sources` (registry rows) in turn, replayed, until the own
  * position reaches `tail.position` or every source failed. The join
  * handshake uses it with the leader as the one source. Returns the own
- * tail afterwards.
+ * tail afterwards, with `unwritten`: how many of the sources sent links
+ * that could not be written, or refused because this validator is on
+ * their ignore list (src/validators/ignore-list.js). The catch-up pass
+ * gives up by it.
  */
 export async function fetchChainFrom(sources, tail) {
   let own = await ownTail();
+  let unwritten = 0;
   for (const source of sources) {
     while (own.position < tail.position) {
       const limit = Math.min(env.network.chainChunkLinks, tail.position - own.position);
       const answer = await sendChainLinks(source, { afterPosition: own.position, limit });
       if (answer.reason) {
         console.log(`validator ${source.id} sent no chain links: ${answer.reason}`);
+        if (answer.onIgnoreList) unwritten += 1;
         break;
       }
       if (answer.links.length === 0) {
@@ -512,11 +541,14 @@ export async function fetchChainFrom(sources, tail) {
         break;
       }
       const replayed = await replayLinks(answer.links);
-      if (!replayed.ok) break;
+      if (!replayed.ok) {
+        unwritten += 1;
+        break;
+      }
       own = await ownTail();
       console.log(`replayed ${answer.links.length} links from validator ${source.id}, now at position ${own.position}`);
     }
     if (own.position >= tail.position) break;
   }
-  return own;
+  return { ...own, unwritten };
 }

@@ -1,5 +1,6 @@
 import { env } from '../config/env.js';
 import { isObject } from '../util/is-object.js';
+import { noteLinksSent, refuseLinks, saysSameLinksTwice } from '../validators/ignore-list.js';
 import { postToValidators } from '../validators/validators.client.js';
 import { findActiveValidator } from '../validators/validators.queries.js';
 import { signPayload, verifyPayloadSignature } from '../validators/validators.signing.js';
@@ -11,7 +12,10 @@ import { findLinksAfter } from './chain-links.queries.js';
  * answers (docs/schemas.md section 19). Both sides are here: sendChainLinks
  * asks one validator and checks the answer, receiveChainLinks checks a
  * request and reads the links. Replaying what came back is
- * replay.service.js. A validator-to-validator message like the others
+ * replay.service.js. The validator that answers keeps an ignore list
+ * (src/validators/ignore-list.js): a validator that asks it for the same
+ * links a second time gets none from it for IGNORED_SECONDS. A
+ * validator-to-validator message like the others
  * (validators/validators.messages.js): { payload, signature }, the payload
  * signed as its RFC 8785 canonical bytes by the sender's P-256 key.
  */
@@ -30,7 +34,9 @@ export const CHAIN_LINKS_LIST = 'chainLinksList';
  * that validator, validatorTo this one, and afterPosition the one asked.
  * Resolves with { links } (ascending, at most limit, each as
  * chain-links.queries.js findLinksAfter shapes them) or { reason }, with
- * noAnswer: true when the validator gave no answer.
+ * noAnswer: true when the validator gave no answer, and with
+ * onIgnoreList: true when it refused because this validator is on its
+ * ignore list.
  *
  *   payload: {
  *     type:          'chainLinks'
@@ -53,7 +59,10 @@ export async function sendChainLinks(validator, { afterPosition, limit }) {
 
   const [answer] = await postToValidators([validator], '/chain-links', request);
   if (answer.noAnswer) return { reason: `no answer: ${answer.reason}`, noAnswer: true };
-  if (answer.status !== 200) return { reason: `answered ${answer.status}: ${answer.body}` };
+  if (answer.status !== 200) {
+    const onIgnoreList = answer.status === 400 && saysSameLinksTwice(answer.body);
+    return { reason: `answered ${answer.status}: ${answer.body}`, ...(onIgnoreList && { onIgnoreList }) };
+  }
 
   let receipt;
   try {
@@ -83,9 +92,12 @@ export async function sendChainLinks(validator, { afterPosition, limit }) {
  * that `limit` is at most CHAIN_CHUNK_LINKS; that `validator` is an active
  * row of this validator's own registry, ignored or not (a joiner is ignored
  * while it catches up), and that the signature verifies against that row's
- * key. Then reads the links above `afterPosition`, ascending, at most
- * `limit`, and answers them. Returns { ok: true, receipt } with the signed
- * chain links list, or { ok: false, reason }.
+ * key; and that the asker is not on this validator's ignore list, which a
+ * second request for the same links puts it on (ignore-list.js
+ * refuseLinks). Then reads the links above `afterPosition`, ascending, at
+ * most `limit`, answers them, and keeps the request's position for that
+ * list. Returns { ok: true, receipt } with the signed chain links list,
+ * or { ok: false, reason }.
  *
  *   payload: {
  *     type:          'chainLinksList'
@@ -112,7 +124,11 @@ export async function receiveChainLinks(body) {
   const badSignature = verifyPayloadSignature(payload, signature, sender);
   if (badSignature) return { ok: false, reason: badSignature };
 
+  const refusal = refuseLinks(payload.validator, payload.afterPosition);
+  if (refusal !== null) return { ok: false, reason: refusal };
+
   const links = await findLinksAfter(payload.afterPosition, payload.limit);
+  if (links.length > 0) noteLinksSent(payload.validator, payload.afterPosition);
   const answer = {
     type: CHAIN_LINKS_LIST,
     validatorFrom: env.validator.id,

@@ -328,6 +328,7 @@ Shared values, in `network/testnet.env`. Each of them is required, but for four 
 | `HELD_ROWS_PAGE` | `100` | The most rows in one page of held rows. |
 | `UNAPPROVED_AGE_LIMIT_SECONDS` | `300` | How long a held row may stay unapproved before it is dropped; also the age from which an approved waiting transfer is reported to the masterpod. |
 | `BREAK_VERSION_FROM` | `2099-01-01T00:00:00Z` | The moment, in UTC, from which a validator shows this code's break version, and ten seconds later asks it of others; far ahead means not set yet. |
+| `IGNORED_SECONDS` | `43200` | How long a validator stays out: one voted out twice for a no or its tables, one that could write no chain links, one on an ignore list. |
 
 Machine values, in `.env`, and one that neither file names:
 

@@ -6,6 +6,7 @@ import { version } from '../util/version.js';
 import { shownBreakVersion } from '../validators/break-version.js';
 import { isCounted } from '../validators/join.service.js';
 import { appliedRegistry } from '../validators/registry.service.js';
+import { hasTakenItselfOut } from '../validators/self-check.js';
 import { findIgnoredIds, findLeaderId } from '../validators/validators.queries.js';
 import { ownPublicKeyHex } from '../validators/validators.signing.js';
 
@@ -30,7 +31,9 @@ export async function checkDatabase() {
  * recordHash } (garlic-chain.queries.js findTailRow), the leader's id or
  * null, and the ids this validator ignores, ascending
  * (validators.queries.js); `counted`, the in-memory flag of
- * join.service.js; and `tables`, the hashes of the tables checks this
+ * join.service.js; `tookItselfOut`, true from the moment this validator
+ * took itself out for its tables until it joins again
+ * (src/validators/self-check.js); and `tables`, the hashes of the tables checks this
  * validator stands for, at most its last two, newest first, each
  * { at, hash }, empty before its first and while it does not count itself
  * (src/daddy/tables-check.js). The three table reads are null when the
@@ -47,6 +50,7 @@ export async function identity() {
     leader: tables.leader,
     ignored: tables.ignored,
     counted: isCounted(),
+    tookItselfOut: hasTakenItselfOut(),
     tables: shownTablesHashes(),
   };
 }

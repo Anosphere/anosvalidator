@@ -173,7 +173,7 @@ export const env = Object.freeze({
 
   // The calls between validators (src/validators/validators.client.js) and
   // the catch-up, the ignore votes and the joining built on them
-  // (docs/schemas.md section 19). All eight in network/testnet.env and
+  // (docs/schemas.md section 19). All nine in network/testnet.env and
   // required, so a validator with an old env file stops at boot naming the
   // variable: the timeout of every call, in seconds; the floor an ignore
   // vote may not take the counted validators below, a percent of the
@@ -182,9 +182,14 @@ export const env = Object.freeze({
   // (src/votes/votes.service.js); how long a joiner may hold the leader's
   // rounds, in seconds; how long an originator waits for the vote after no
   // answer, in seconds; how many links a chain chunk carries at most; how
-  // many rows a page of held rows carries at most; and the moment from
+  // many rows a page of held rows carries at most; the moment from
   // which this code's break version counts, in milliseconds
-  // (src/validators/break-version.js).
+  // (src/validators/break-version.js); and how long a validator stays
+  // out, in seconds: one that was voted out twice for saying no or for
+  // its tables (src/votes/coming-back.js), one that could write none of
+  // the chain links it asked every validator for
+  // (src/garlic-chain/replay.service.js), and one on another
+  // validator's ignore list (src/validators/ignore-list.js).
   network: Object.freeze({
     callTimeoutSeconds: requiredInteger('VALIDATOR_CALL_TIMEOUT_SECONDS'),
     ignoreFloorPercent: requiredInteger('IGNORE_FLOOR_PERCENT'),
@@ -194,6 +199,7 @@ export const env = Object.freeze({
     chainChunkLinks: requiredInteger('CHAIN_CHUNK_LINKS'),
     heldRowsPage: requiredInteger('HELD_ROWS_PAGE'),
     breakVersionFromMs: requiredMoment('BREAK_VERSION_FROM'),
+    ignoredSeconds: requiredInteger('IGNORED_SECONDS'),
   }),
 
   // How long a held row may stay unapproved before the validator that
