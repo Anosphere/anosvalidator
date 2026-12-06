@@ -68,6 +68,22 @@ function requiredList(name) {
   return Object.freeze(items);
 }
 
+/**
+ * A required variable that names a moment: a date and time in UTC, in one
+ * form, 2026-12-20T03:00:00Z, with or without thousandths of a second. A
+ * time with no Z would be read by each machine's own time zone, and a day
+ * that does not exist would be read as a later one, so anything else stops
+ * the boot. Returned in milliseconds.
+ */
+function requiredMoment(name) {
+  const value = required(name);
+  const ms = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(value) ? Date.parse(value) : NaN;
+  if (Number.isNaN(ms) || new Date(ms).toISOString() !== value.replace(/(:\d{2})Z$/, '$1.000Z')) {
+    throw new Error(`${name} must be a date and time in UTC such as 2026-12-20T03:00:00Z, got "${value}"`);
+  }
+  return ms;
+}
+
 export const env = Object.freeze({
   nodeEnv: process.env.NODE_ENV ?? 'development',
   port: Number(process.env.PORT) || 3000,
@@ -107,6 +123,10 @@ export const env = Object.freeze({
   // assisted account must be dated within the offset of the validator's
   // clock, before or after. A cancel of an assisted transfer or of an
   // escrow trade waits until its transfer is more than the offset old.
+  // The offset bounds a follow-up's signedAt in the same way: within the
+  // offset of the validator's clock, before or after, and for an
+  // attestation and a verdict no more than the offset ahead
+  // (src/attachments/attachments.service.js checkSignedAt).
   locks: Object.freeze({
     guardedMinutes: requiredInteger('GUARDED_LOCK_MINUTES'),
     vaultMinutes: requiredInteger('VAULT_LOCK_MINUTES'),
@@ -157,21 +177,35 @@ export const env = Object.freeze({
 
   // The calls between validators (src/validators/validators.client.js) and
   // the catch-up, the ignore votes and the joining built on them
-  // (docs/schemas.md section 19). All six in network/testnet.env and
+  // (docs/schemas.md section 19). All nine in network/testnet.env and
   // required, so a validator with an old env file stops at boot naming the
   // variable: the timeout of every call, in seconds; the floor an ignore
   // vote may not take the counted validators below, a percent of the
-  // active rows; how long a joiner may hold the leader's rounds, in
-  // seconds; how long an originator waits for the vote after no answer, in
-  // seconds; how many links a chain chunk carries at most; how many rows a
-  // page of held rows carries at most.
+  // active rows; the higher floor of an ignore vote that names a validator
+  // that is up, a percent of the active rows too, which a validator also
+  // holds before it reports a no and before it takes itself out
+  // (src/votes/votes.service.js); how long a joiner may hold the leader's
+  // rounds, in seconds; how long an originator waits for the vote on the
+  // validators that it reported, in seconds; how many links a chain chunk
+  // carries at most; how
+  // many rows a page of held rows carries at most; the moment from
+  // which this code's break version counts, in milliseconds
+  // (src/validators/break-version.js); and how long a validator stays
+  // out, in seconds: one that was voted out twice for saying no or for
+  // its tables (src/votes/coming-back.js), one that could write none of
+  // the chain links it asked every validator for
+  // (src/garlic-chain/replay.service.js), and one on another
+  // validator's ignore list (src/validators/ignore-list.js).
   network: Object.freeze({
     callTimeoutSeconds: requiredInteger('VALIDATOR_CALL_TIMEOUT_SECONDS'),
     ignoreFloorPercent: requiredInteger('IGNORE_FLOOR_PERCENT'),
+    ignoreFloorUpPercent: requiredInteger('IGNORE_FLOOR_UP_PERCENT'),
     joinHoldSeconds: requiredInteger('JOIN_HOLD_SECONDS'),
     noAnswerWaitSeconds: requiredInteger('NO_ANSWER_WAIT_SECONDS'),
     chainChunkLinks: requiredInteger('CHAIN_CHUNK_LINKS'),
     heldRowsPage: requiredInteger('HELD_ROWS_PAGE'),
+    breakVersionFromMs: requiredMoment('BREAK_VERSION_FROM'),
+    ignoredSeconds: requiredInteger('IGNORED_SECONDS'),
   }),
 
   // How long a held row may stay unapproved before the validator that

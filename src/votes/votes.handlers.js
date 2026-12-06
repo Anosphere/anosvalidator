@@ -49,5 +49,5 @@ export async function noAnswerReport(req, res) {
   }
 
   res.status(200).json({});
-  handleReport(result.validatorIds, result.reporter).catch((err) => console.log(err));
+  handleReport(result.validatorIds, result.reporter, result.refused).catch((err) => console.log(err));
 }

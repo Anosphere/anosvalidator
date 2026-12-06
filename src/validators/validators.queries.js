@@ -11,8 +11,9 @@ import { query } from '../db/pool.js';
  * only by the proof of an ignore or include vote (src/votes/). A validator
  * is counted when it is active and not ignored: messages go to the counted
  * peers and are accepted from counted validators. Membership alone (active,
- * ignored or not) is enough for the chain chunk read, the join request, the
- * held rows and ready, which a joiner sends while it is still ignored. A
+ * ignored or not) is what the chain chunk read, the join request, the held
+ * rows and ready ask of their sender: a joiner sends them while it is
+ * still ignored. A
  * removed validator keeps its row, inactive, so its old signatures can
  * still be verified.
  *
@@ -114,6 +115,25 @@ export async function findNextCounted(afterId) {
      ORDER BY (id > $1) DESC, id
      LIMIT 1`,
     [afterId],
+  );
+  return rows.length === 0 ? null : rows[0].id;
+}
+
+/**
+ * The first counted validator in the ring after `afterId` that `exceptIds`
+ * do not hold: the lowest such id above `afterId`, wrapping round to the
+ * lowest such id. Null when there is none. It is findNextCounted with some
+ * validators passed over. A validator whose server is down, or that has
+ * taken itself out, stays counted until the proof of a vote, so the next
+ * counted validator after a leader can be one that the same report or
+ * vote names (src/votes/votes.messages.js findStarterAfterLeader).
+ */
+export async function findNextCountedExcept(afterId, exceptIds) {
+  const { rows } = await query(
+    `SELECT id FROM validators WHERE active AND NOT ignored AND id <> ALL($2::int[])
+     ORDER BY (id > $1) DESC, id
+     LIMIT 1`,
+    [afterId, exceptIds],
   );
   return rows.length === 0 ? null : rows[0].id;
 }

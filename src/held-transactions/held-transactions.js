@@ -5,7 +5,7 @@ import {
   insertAssisted,
   markAssistedApproved,
 } from '../assisted-transfers/assisted-transfers.queries.js';
-import { query } from '../db/pool.js';
+import { APPROVAL_TAKEN_BACK, appendLine } from '../daddy/daddy.queries.js';
 import {
   ESCROW_CONFLICT_REASONS,
   findEscrow,
@@ -114,6 +114,19 @@ export const HELD_TABLES = Object.freeze({
 /** The five table names, in the order above. */
 export const HELD_TABLE_NAMES = Object.freeze(Object.keys(HELD_TABLES));
 
+/** The ten reasons of the five tables' conflictReasons. */
+const CONFLICT_REASONS = new Set(HELD_TABLE_NAMES.flatMap((table) => Object.values(HELD_TABLES[table].conflictReasons)));
+
+/**
+ * Whether `reason` is one a transaction is refused with because a holding
+ * table already holds a row with its id or for its account: one of the
+ * five tables' conflict reasons, whichever check gave it (the look across
+ * the tables before an insert, or the insert's own backstop).
+ */
+export function isHeldConflict(reason) {
+  return CONFLICT_REASONS.has(reason);
+}
+
 /**
  * Looks for a transaction (its id as 32 raw bytes) across the five holding
  * tables. Returns { table, approved, ogTransaction } naming the table that
@@ -138,9 +151,5 @@ export async function findHeld(transactionId) {
  */
 export async function takeApprovalBack(table, transactionId) {
   if (!HELD_TABLE_NAMES.includes(table)) throw new Error(`${table} is not a holding table`);
-  const { rowCount } = await query(
-    `UPDATE ${table} SET approved = false WHERE transaction_id = $1 AND approved`,
-    [transactionId],
-  );
-  return rowCount === 1;
+  return appendLine(APPROVAL_TAKEN_BACK, table, transactionId);
 }

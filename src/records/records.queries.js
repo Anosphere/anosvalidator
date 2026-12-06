@@ -1,3 +1,4 @@
+import { LEFT, appendLine, leftBody } from '../daddy/daddy.queries.js';
 import { query } from '../db/pool.js';
 
 /**
@@ -7,8 +8,9 @@ import { query } from '../db/pool.js';
  * it leaves locked_transactions (docs/schemas.md section 28).
  * The two tables have the same columns; a move is one database transaction
  * on `client`, a connection checked out of the pool: the insert of the row
- * and its child rows as one JSON record, then the deletes. Every validator
- * does every move for itself, so the copies stay identical. Since
+ * and its child rows as one JSON record, then the row's `left` line in the
+ * daddy table (src/daddy/daddy.queries.js), whose trigger deletes them.
+ * Every validator does every move for itself, so the copies stay identical. Since
  * 2026-11-08 the archives are read too: findArchivedProposals and
  * findArchivedProposal, the decided fund proposals the fund proposal reads
  * answer (docs/schemas.md section 25).
@@ -62,12 +64,16 @@ const SOURCES = Object.freeze({
 /**
  * Moves the row with this transaction id out of `source` into logs, with
  * `outcome` saying why (WRITTEN, USER_CANCELLED or RECEIVER_CANCELLED). One
- * database transaction on `client`: the insert, then the deletes of the
- * child rows and the row. Throws when there is no such row, or on any
- * database error, after rolling back.
+ * database transaction on `client`: the insert, then the row's `left` line
+ * in the daddy table, whose trigger deletes the child rows and the row and
+ * keeps them in the line. `at` is the moment of what takes the row out, as
+ * a line carries it (src/daddy/moments.js lineMoment): the date of the
+ * cancel, of the verdict or of the leader's list. With null the line
+ * carries no moment and keeps nothing. Throws when there is no such row,
+ * or on any database error, after rolling back.
  */
-export function moveToLogs(client, source, outcome, transactionId) {
-  return move(client, LOGS, source, outcome, transactionId);
+export function moveToLogs(client, source, outcome, transactionId, at) {
+  return move(client, LOGS, source, outcome, transactionId, at);
 }
 
 /**
@@ -75,11 +81,11 @@ export function moveToLogs(client, source, outcome, transactionId) {
  * with `outcome` saying why (WRITTEN, ARBITRATED_SUCCESS, ARBITRATED_CANCEL
  * or VOTE_FAILED). Otherwise as moveToLogs.
  */
-export function moveToArchives(client, source, outcome, transactionId) {
-  return move(client, ARCHIVES, source, outcome, transactionId);
+export function moveToArchives(client, source, outcome, transactionId, at) {
+  return move(client, ARCHIVES, source, outcome, transactionId, at);
 }
 
-async function move(client, target, source, outcome, transactionId) {
+async function move(client, target, source, outcome, transactionId, at) {
   const spec = SOURCES[source];
   if (!spec) throw new TypeError(`Rows do not leave ${source} for ${target}`);
 
@@ -101,10 +107,7 @@ async function move(client, target, source, outcome, transactionId) {
     if (rowCount !== 1) {
       throw new Error(`no ${source} row ${transactionId.toString('hex')} to move to ${target}`);
     }
-    if (spec.children) {
-      await client.query(`DELETE FROM ${spec.children.table} WHERE transaction_id = $1`, [transactionId]);
-    }
-    await client.query(`DELETE FROM ${source} WHERE transaction_id = $1`, [transactionId]);
+    await appendLine(LEFT, source, transactionId, leftBody(outcome, at ?? null), client);
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');

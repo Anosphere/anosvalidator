@@ -950,12 +950,16 @@ COMMENT ON COLUMN nonces.expires_at IS 'now plus twice TIMESTAMP_WINDOW_SECONDS 
 
 -- ---------------------------------------------------------------------------
 -- ignore_votes: the votes that change who is counted (src/votes/). A vote
--- names validators and goes one of two ways: ignore (they gave no answer)
--- or include (a joiner is back). Every validator stores a passed vote when
+-- names validators and goes one of two ways: ignore (they gave no answer,
+-- fail the health check, or pass it and said no to a transaction or a
+-- follow-up) or include (a joiner is back). Every validator stores a
+-- passed vote when
 -- it applies the proof, which is what sets or clears validators.ignored;
 -- the starter also stores a vote it started and lost, with the receipts it
 -- got. record holds the signed request and every receipt kept, so the
--- change of the count can be checked later. Rows are never deleted. Added
+-- change of the count can be checked later; a leader reads the receipts'
+-- reasons before it takes a validator back (src/votes/coming-back.js).
+-- Rows are never deleted. Added
 -- after the other tables were in use (2026-11-07), so db:setup adds it to
 -- an existing database.
 -- Stand-alone table: no foreign keys.
@@ -972,8 +976,9 @@ CREATE TABLE IF NOT EXISTS ignore_votes (
   -- The validators named.
   validator_ids  INTEGER[]    NOT NULL,
 
-  -- Who started it: the leader, or the next validator in the ring when the
-  -- leader itself is named.
+  -- Who started it: the leader, or, when the leader itself is named, the
+  -- validator that starts such a vote (src/votes/votes.messages.js
+  -- findStarterAfterLeader).
   started_by     INTEGER      NOT NULL,
 
   -- passed or failed.
@@ -989,7 +994,7 @@ COMMENT ON TABLE  ignore_votes               IS 'The votes that change who is co
 COMMENT ON COLUMN ignore_votes.vote_id       IS 'The SHA-256 of the canonical request payload without voteId, 32 raw bytes.';
 COMMENT ON COLUMN ignore_votes.action        IS 'ignore or include.';
 COMMENT ON COLUMN ignore_votes.validator_ids IS 'The validators named, ascending.';
-COMMENT ON COLUMN ignore_votes.started_by    IS 'The starter: the leader, or the next validator in the ring when the leader is named.';
+COMMENT ON COLUMN ignore_votes.started_by    IS 'The starter: the leader, or, when the leader is named, the first counted validator after it that the vote does not name.';
 COMMENT ON COLUMN ignore_votes.outcome       IS 'passed or failed.';
 COMMENT ON COLUMN ignore_votes.record        IS '{ request, receipts }: the signed request and every receipt kept, as JSON.';
 COMMENT ON COLUMN ignore_votes.created_at    IS 'When the row was inserted. Set by default, never changed.';
@@ -1019,3 +1024,348 @@ CREATE TABLE IF NOT EXISTS masterpod_reports (
 COMMENT ON TABLE  masterpod_reports                IS 'The waiting transfers this validator has told the masterpod about: one row per transfer, written when the masterpod answered for it. Rows are never changed or deleted.';
 COMMENT ON COLUMN masterpod_reports.transaction_id IS 'The reported transfer. SHA-256 digest, 32 raw bytes.';
 COMMENT ON COLUMN masterpod_reports.created_at     IS 'When the masterpod answered for it. Set by default, never changed.';
+
+
+-- ---------------------------------------------------------------------------
+-- daddy: every write to the five holding tables (pending,
+-- locked_transactions, assisted_transfers, escrow_transfers, fund_proposals)
+-- and their two child tables (escrow_arbitrations, guardian_votes), one line
+-- a write, in the order this validator made them. Append-only: a line is
+-- never changed and never deleted.
+--
+-- The seven tables are derived from it. The program inserts a line
+-- (src/daddy/daddy.queries.js), and the trigger below makes the line's
+-- change in its table inside the same statement, as the balances are
+-- derived from the garlic chain above. No statement of the program inserts
+-- into, updates or deletes from one of the seven tables itself: a change
+-- made past this table would be missing from the lines.
+--
+-- kind says what a line does, table_name where, transaction_id to which
+-- row, and body carries what the write needs:
+--
+--   stored             a transaction's row is inserted. body: accountId
+--                      (hex), ogTransaction, and the table's own columns
+--                      where it has them: futureDate, accountIdTo,
+--                      voteClosesAt, proposerWeight.
+--   approved           the row's approved flag turns true.
+--   approvalTakenBack  the row's approved flag turns false again.
+--   followUpStored     a follow-up is stored. In a slot of the row: body
+--                      holds slot and object. As a child row (table_name is
+--                      the child table): arbitratorAccountId (hex), verdict
+--                      and signature, or guardianAccountId (hex), vote,
+--                      weight and signature.
+--   followUpApproved   that follow-up's approved flag turns true. body:
+--                      slot, or the signer's account id as above.
+--   left               the row is deleted, with its child rows. body: why,
+--                      and at, the moment of what took the row out, by that
+--                      thing's own date, absent when it has none. With
+--                      keepRow true the trigger adds the row as it was
+--                      under row, and its child rows under children: the
+--                      tables check reads a row back from there
+--                      (src/daddy/tables-check.js). With a child table as
+--                      table_name, the child rows of that transaction are
+--                      deleted alone.
+--   copied             a row taken from another validator is inserted
+--                      with every column as received, and its child rows:
+--                      from the leader at a join, or from a validator
+--                      that shows the network's hash at a catch up of the
+--                      tables (src/daddy/tables-catch-up.js). body: row,
+--                      children.
+--   carriedOver        a row that was in its table before the table had
+--                      lines. The trigger changes nothing for it. body:
+--                      row, children.
+--
+-- A line whose write changes no row is not kept: the trigger answers NULL,
+-- the insert reports no row, and that is how the program learns that a flag
+-- was set already, a slot was taken or a row is not there. A unique
+-- violation of the derived table reaches the program as the database raised
+-- it, with the constraint's name.
+--
+-- line numbers the lines in the order of this validator's own writes, with
+-- a gap where a line was not kept. The order differs from validator to
+-- validator, and nothing compares it: the tables check goes by the dates
+-- inside the transactions and the follow-ups.
+--
+-- A validator whose code appends lines to a database without the trigger
+-- would write nothing to its seven tables. So the server looks for the
+-- trigger at its start (src/server.js) and does not start without it.
+-- Running this file again (scripts/setup-db.sh) puts the function below in
+-- the old one's place.
+-- Stand-alone table: no foreign keys.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS daddy (
+  -- The line's number, counting up in the order of this validator's writes.
+  line            BIGINT       GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+
+  -- When this validator appended the line, by its own clock.
+  appended_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+
+  -- What the line does: one of the eight kinds above. The trigger refuses
+  -- any other, so the column carries no CHECK of its own.
+  kind            TEXT         NOT NULL,
+
+  -- The table the line writes to: one of the seven. The trigger refuses any
+  -- other.
+  table_name      TEXT         NOT NULL,
+
+  -- The transaction the line is about. SHA-256 digest, 32 raw bytes.
+  transaction_id  BYTEA        NOT NULL
+                               CHECK (octet_length(transaction_id) = 32),
+
+  -- What the write needs, by kind.
+  body            JSONB        NOT NULL DEFAULT '{}'::jsonb
+);
+
+-- The lines of one transaction, in their order: the look at a row's newest
+-- line when rows are carried over (src/daddy/daddy.queries.js).
+CREATE INDEX IF NOT EXISTS daddy_transaction_idx
+  ON daddy (transaction_id, line);
+
+-- The rows that left and were kept, by the moment of what took them out:
+-- the tables check reads the ones whose moment lies after its cut. A
+-- partial index: it holds those lines alone.
+CREATE INDEX IF NOT EXISTS daddy_left_at_idx
+  ON daddy ((body->>'at'))
+  WHERE kind = 'left' AND body ? 'row';
+
+COMMENT ON TABLE  daddy                IS 'Every write to the five holding tables and their two child tables, one line a write. Append-only. The seven tables are derived from it by the daddy_apply_line trigger. Stand-alone; no foreign keys.';
+COMMENT ON COLUMN daddy.line           IS 'The line''s number, counting up in the order of this validator''s own writes. Differs from validator to validator.';
+COMMENT ON COLUMN daddy.appended_at    IS 'When this validator appended the line, by its own clock. Set by default, never changed.';
+COMMENT ON COLUMN daddy.kind           IS 'What the line does: stored, approved, approvalTakenBack, followUpStored, followUpApproved, left, copied or carriedOver.';
+COMMENT ON COLUMN daddy.table_name     IS 'The table the line writes to: one of the five holding tables or their two child tables.';
+COMMENT ON COLUMN daddy.transaction_id IS 'The transaction the line is about. SHA-256 digest, 32 raw bytes.';
+COMMENT ON COLUMN daddy.body           IS 'What the write needs, by kind, as JSON. A left line that kept its row holds it under row, as to_jsonb wrote it.';
+
+
+-- ---------------------------------------------------------------------------
+-- A line of daddy stays as it was appended: every UPDATE, DELETE and
+-- TRUNCATE is refused. Without it a changed or missing line could never be
+-- told from a write that did not happen.
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION refuse_daddy_change()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RAISE EXCEPTION 'daddy is append-only: a line is never changed or deleted';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER daddy_refuse_change
+  BEFORE UPDATE OR DELETE ON daddy
+  FOR EACH ROW
+  EXECUTE FUNCTION refuse_daddy_change();
+
+CREATE OR REPLACE TRIGGER daddy_refuse_truncate
+  BEFORE TRUNCATE ON daddy
+  FOR EACH STATEMENT
+  EXECUTE FUNCTION refuse_daddy_change();
+
+
+-- ---------------------------------------------------------------------------
+-- Deriving the seven tables: each line that is appended to daddy makes its
+-- change in its table here, before the line itself is stored, so the line
+-- and the change commit together or not at all. The statements are the ones
+-- the program ran on the tables before the lines, each with the same
+-- condition, so the program gets the answer it always got: a line that
+-- changed no row is answered NULL and is not kept.
+--
+-- A table name or a slot name goes into a statement only after it was held
+-- against the names below, and then through format's %I.
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION apply_daddy_line()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  holding  boolean;  -- table_name is one of the five holding tables
+  child    text;     -- the child table whose rows ride with table_name's rows
+  signer   text;     -- that child table's signer column, which orders its rows
+  slot     text;
+  held     jsonb;
+  kids     jsonb;
+  kid      jsonb;
+  changed  integer;
+BEGIN
+  holding := coalesce(NEW.table_name IN ('pending', 'locked_transactions', 'assisted_transfers',
+                                         'escrow_transfers', 'fund_proposals'), false);
+  IF NOT holding AND NEW.table_name IS DISTINCT FROM 'escrow_arbitrations'
+                 AND NEW.table_name IS DISTINCT FROM 'guardian_votes' THEN
+    RAISE EXCEPTION 'daddy: % is not one of the seven tables', NEW.table_name;
+  END IF;
+  IF NEW.table_name = 'escrow_transfers' THEN
+    child := 'escrow_arbitrations';
+    signer := 'arbitrator_account_id';
+  ELSIF NEW.table_name = 'fund_proposals' THEN
+    child := 'guardian_votes';
+    signer := 'guardian_account_id';
+  END IF;
+
+  -- stored: the transaction's row, with the table's own columns.
+  IF NEW.kind = 'stored' AND holding THEN
+    IF NEW.table_name = 'pending' THEN
+      INSERT INTO pending (transaction_id, account_id, og_transaction)
+      VALUES (NEW.transaction_id, decode(NEW.body->>'accountId', 'hex'), NEW.body->'ogTransaction');
+    ELSIF NEW.table_name = 'locked_transactions' THEN
+      INSERT INTO locked_transactions (transaction_id, account_id, future_date, og_transaction)
+      VALUES (NEW.transaction_id, decode(NEW.body->>'accountId', 'hex'),
+              (NEW.body->>'futureDate')::timestamptz, NEW.body->'ogTransaction');
+    ELSIF NEW.table_name = 'assisted_transfers' THEN
+      INSERT INTO assisted_transfers (transaction_id, account_id, og_transaction, future_date)
+      VALUES (NEW.transaction_id, decode(NEW.body->>'accountId', 'hex'), NEW.body->'ogTransaction',
+              (NEW.body->>'futureDate')::timestamptz);
+    ELSIF NEW.table_name = 'escrow_transfers' THEN
+      INSERT INTO escrow_transfers (transaction_id, account_id, account_id_to, og_transaction)
+      VALUES (NEW.transaction_id, decode(NEW.body->>'accountId', 'hex'),
+              decode(NEW.body->>'accountIdTo', 'hex'), NEW.body->'ogTransaction');
+    ELSE
+      INSERT INTO fund_proposals (transaction_id, account_id, og_transaction, vote_closes_at, proposer_weight)
+      VALUES (NEW.transaction_id, decode(NEW.body->>'accountId', 'hex'), NEW.body->'ogTransaction',
+              (NEW.body->>'voteClosesAt')::timestamptz, (NEW.body->>'proposerWeight')::integer);
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- approved, and the approved mark taken back.
+  IF NEW.kind = 'approved' AND holding THEN
+    EXECUTE format('UPDATE %I SET approved = true WHERE transaction_id = $1 AND approved = false', NEW.table_name)
+      USING NEW.transaction_id;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed = 0 THEN RETURN NULL; END IF;
+    RETURN NEW;
+  END IF;
+  IF NEW.kind = 'approvalTakenBack' AND holding THEN
+    EXECUTE format('UPDATE %I SET approved = false WHERE transaction_id = $1 AND approved', NEW.table_name)
+      USING NEW.transaction_id;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed = 0 THEN RETURN NULL; END IF;
+    RETURN NEW;
+  END IF;
+
+  -- A follow-up in a slot of the row: stored while the slot is empty,
+  -- approved while it is filled and not approved yet.
+  IF NEW.kind IN ('followUpStored', 'followUpApproved') AND holding THEN
+    slot := NEW.body->>'slot';
+    IF slot IS NULL OR NOT (
+         (NEW.table_name = 'locked_transactions' AND slot = 'cancellation')
+      OR (NEW.table_name = 'assisted_transfers' AND slot IN ('attestation_1', 'attestation_2', 'cancellation'))
+      OR (NEW.table_name = 'escrow_transfers' AND slot IN ('success_signature', 'cancel_signature', 'dispute_signature'))
+    ) THEN
+      RAISE EXCEPTION 'daddy: % has no slot %', NEW.table_name, slot;
+    END IF;
+    IF NEW.kind = 'followUpStored' THEN
+      IF NEW.body->'object' IS NULL OR jsonb_typeof(NEW.body->'object') <> 'object' THEN
+        RAISE EXCEPTION 'daddy: a followUpStored line for a slot needs body.object';
+      END IF;
+      EXECUTE format('UPDATE %I SET %I = $2 WHERE transaction_id = $1 AND %I IS NULL', NEW.table_name, slot, slot)
+        USING NEW.transaction_id, NEW.body->'object';
+    ELSE
+      EXECUTE format('UPDATE %I SET %I = true WHERE transaction_id = $1 AND %I IS NOT NULL AND %I = false',
+                     NEW.table_name, slot || '_approved', slot, slot || '_approved')
+        USING NEW.transaction_id;
+    END IF;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed = 0 THEN RETURN NULL; END IF;
+    RETURN NEW;
+  END IF;
+
+  -- A follow-up that is a child row: an arbitrator's verdict, a guardian's vote.
+  IF NEW.kind = 'followUpStored' AND NEW.table_name = 'escrow_arbitrations' THEN
+    INSERT INTO escrow_arbitrations (transaction_id, arbitrator_account_id, verdict, signature)
+    VALUES (NEW.transaction_id, decode(NEW.body->>'arbitratorAccountId', 'hex'),
+            NEW.body->>'verdict', NEW.body->'signature')
+    ON CONFLICT (transaction_id, arbitrator_account_id) DO NOTHING;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed = 0 THEN RETURN NULL; END IF;
+    RETURN NEW;
+  END IF;
+  IF NEW.kind = 'followUpApproved' AND NEW.table_name = 'escrow_arbitrations' THEN
+    UPDATE escrow_arbitrations SET approved = true
+     WHERE transaction_id = NEW.transaction_id
+       AND arbitrator_account_id = decode(NEW.body->>'arbitratorAccountId', 'hex')
+       AND approved = false;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed = 0 THEN RETURN NULL; END IF;
+    RETURN NEW;
+  END IF;
+  IF NEW.kind = 'followUpStored' AND NEW.table_name = 'guardian_votes' THEN
+    INSERT INTO guardian_votes (transaction_id, guardian_account_id, vote, weight, signature)
+    VALUES (NEW.transaction_id, decode(NEW.body->>'guardianAccountId', 'hex'),
+            NEW.body->>'vote', (NEW.body->>'weight')::integer, NEW.body->'signature')
+    ON CONFLICT (transaction_id, guardian_account_id) DO NOTHING;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed = 0 THEN RETURN NULL; END IF;
+    RETURN NEW;
+  END IF;
+  IF NEW.kind = 'followUpApproved' AND NEW.table_name = 'guardian_votes' THEN
+    UPDATE guardian_votes SET approved = true
+     WHERE transaction_id = NEW.transaction_id
+       AND guardian_account_id = decode(NEW.body->>'guardianAccountId', 'hex')
+       AND approved = false;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed = 0 THEN RETURN NULL; END IF;
+    RETURN NEW;
+  END IF;
+
+  -- left: the row goes, and its child rows with it. The row as it was is
+  -- read first, and stays in the line when the line asks for it.
+  IF NEW.kind = 'left' AND holding THEN
+    EXECUTE format('SELECT to_jsonb(t) FROM %I t WHERE t.transaction_id = $1', NEW.table_name)
+      INTO held USING NEW.transaction_id;
+    IF held IS NULL THEN RETURN NULL; END IF;
+    IF child IS NOT NULL THEN
+      EXECUTE format('SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.%I), ''[]''::jsonb) FROM %I c WHERE c.transaction_id = $1',
+                     signer, child)
+        INTO kids USING NEW.transaction_id;
+      EXECUTE format('DELETE FROM %I WHERE transaction_id = $1', child) USING NEW.transaction_id;
+    END IF;
+    EXECUTE format('DELETE FROM %I WHERE transaction_id = $1', NEW.table_name) USING NEW.transaction_id;
+    IF coalesce((NEW.body->>'keepRow')::boolean, false) THEN
+      NEW.body := NEW.body || jsonb_build_object('row', held);
+      IF kids IS NOT NULL THEN
+        NEW.body := NEW.body || jsonb_build_object('children', kids);
+      END IF;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- left on a child table: the child rows of that transaction alone.
+  IF NEW.kind = 'left' THEN
+    EXECUTE format('DELETE FROM %I WHERE transaction_id = $1', NEW.table_name) USING NEW.transaction_id;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed = 0 THEN RETURN NULL; END IF;
+    RETURN NEW;
+  END IF;
+
+  -- copied: the row with every column as it came, then its child rows.
+  IF NEW.kind = 'copied' AND holding THEN
+    IF decode(substr(NEW.body->'row'->>'transaction_id', 3), 'hex') IS DISTINCT FROM NEW.transaction_id THEN
+      RAISE EXCEPTION 'daddy: a copied line whose row is not its transaction''s';
+    END IF;
+    EXECUTE format('INSERT INTO %I SELECT * FROM jsonb_populate_record(NULL::%I, $1)', NEW.table_name, NEW.table_name)
+      USING NEW.body->'row';
+    IF child IS NOT NULL THEN
+      FOR kid IN SELECT * FROM jsonb_array_elements(coalesce(NEW.body->'children', '[]'::jsonb)) LOOP
+        EXECUTE format('INSERT INTO %I SELECT * FROM jsonb_populate_record(NULL::%I, $1)', child, child)
+          USING kid;
+      END LOOP;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- carriedOver: the row is in its table already.
+  IF NEW.kind = 'carriedOver' AND holding THEN
+    RETURN NEW;
+  END IF;
+
+  RAISE EXCEPTION 'daddy: no % line for %', NEW.kind, NEW.table_name;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER daddy_apply_line
+  BEFORE INSERT ON daddy
+  FOR EACH ROW
+  EXECUTE FUNCTION apply_daddy_line();

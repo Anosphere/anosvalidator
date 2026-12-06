@@ -34,7 +34,9 @@ function reasonOf(err) {
  * body as text, or { id, url, noAnswer: true, reason } when that validator
  * gave no answer. `timeoutSeconds`, optional, replaces the timeout for
  * this call: the vote request waits twice the usual, since a voter's own
- * check of a silent validator takes one timeout before it answers.
+ * check of a silent validator takes one timeout before it answers, and
+ * three times when it carries `refused` (src/votes/votes.messages.js
+ * sendIgnoreVote).
  */
 export async function postToValidators(validators, path, body, { timeoutSeconds } = {}) {
   const json = JSON.stringify(body);
@@ -76,9 +78,9 @@ export async function getFromValidator(validator, path) {
  * Another validator's GET /health, through getFromValidator. Through a
  * doorman the worker's health sits under `worker` in the doorman's own
  * answer, so the body answered here is `body.worker` when that is an
- * object and `body` otherwise: the rig, which has no doorman, and the
- * network are read the same way. The status is the one answered, the
- * doorman's through a doorman.
+ * object and `body` otherwise: a validator that is asked directly and one
+ * behind a doorman are read the same way. The status is the one answered,
+ * the doorman's through a doorman.
  */
 export async function getHealth(validator) {
   const answer = await getFromValidator(validator, '/health');

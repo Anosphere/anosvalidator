@@ -30,7 +30,8 @@ function describe(slot) {
  * may sign for this escrow or a reason, `check(row)`, which a kind may
  * leave out, one more check of its own against the row, null or a reason
  * (2026-11-11: the escrowCancel's wait, escrow-cancel.js), and
- * `onAccepted(transactionId)` the effect once approved on this validator.
+ * `onAccepted(transactionId, ref, signedAt)` the effect once approved on this
+ * validator, `signedAt` being the follow-up's own date.
  * `verify` runs `check` after `signerOf` and before it walks over the
  * slots; a kind that passes none is checked as before.
  */

@@ -2,6 +2,7 @@ import {
   receiveAttachmentApproval,
   receiveProofOfAttachmentAcceptance,
 } from '../attachments/attachments.service.js';
+import { receiveTablesRows } from '../daddy/tables-catch-up.js';
 import { receiveHeldRows, receiveJoinRequest, receiveReady } from './join.service.js';
 import {
   receiveFinalDeclaration,
@@ -15,8 +16,9 @@ import {
 /**
  * Route handlers for messages from other validators. HTTP in and out only;
  * the checking lives in validators.service.js, in attachments.service.js
- * for the two attachment messages, and in join.service.js for the three
- * join messages (the chunk read and the votes have handlers of their own).
+ * for the two attachment messages, in join.service.js for the three join
+ * messages, and in daddy/tables-catch-up.js for the tables rows read (the
+ * chunk read and the votes have handlers of their own).
  */
 
 /** POST /transaction-approval. Answers with a transaction approved receipt. */
@@ -150,4 +152,19 @@ export async function heldRows(req, res) {
 /** POST /ready. Answers with the ready accepted receipt; the hold is over. */
 export async function ready(req, res) {
   answerJoin(res, await receiveReady(req.body), () => `validator ${req.body.payload.validator} is ready`);
+}
+
+/** POST /tables-rows. Answers with a page of one holding table as it would be at a tables check's cut. */
+export async function tablesRows(req, res) {
+  const result = await receiveTablesRows(req.body);
+
+  if (!result.ok) {
+    console.log('failed:', result.reason);
+    res.status(400).json({ error: result.reason });
+    return;
+  }
+
+  const { payload } = result.receipt;
+  console.log(`tables rows of ${payload.table} for the check of ${payload.at}: ${result.count} to validator ${payload.validatorTo}`);
+  res.status(200).json(result.receipt);
 }

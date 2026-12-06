@@ -8,18 +8,21 @@ import {
   FUND_PROPOSAL,
   PAYMENT_TO_FUND,
   TRANSFER_TO_FUND,
+  archiveFailedProposals,
   findReadyProposalIds,
   verifyFundProposal,
   verifyPaymentToFund,
   verifyTransferToFund,
 } from '../fund/fund.service.js';
-import { HELD_TABLES, PENDING, findHeld } from '../held-transactions/held-transactions.js';
+import { HELD_TABLES, PENDING, findHeld, isHeldConflict } from '../held-transactions/held-transactions.js';
 import { findDueIds } from '../locked-transactions/locked-transactions.queries.js';
 import { findApprovedIds } from '../pending/pending.queries.js';
 import { isTransferType, verifyAnosTransfer } from '../transfer/transfer.service.js';
 import { isObject } from '../util/is-object.js';
+import { noteContested } from '../votes/double-spend.js';
 import { IGNORE } from '../votes/votes.messages.js';
 import { drainReports, runVote } from '../votes/votes.service.js';
+import { BREAK_VERSION, askedBreakVersion } from './break-version.js';
 import { LEADER_APART, LEADER_BEHIND, LEVEL, OTHERS_DIFFER, lookAtChainEnds } from './chain-ends.js';
 import { setCounted, startJoinLoop } from './join.service.js';
 import {
@@ -95,6 +98,9 @@ export async function findCountedSender(id, field) {
  *      table the check named (heldIn, through the registry in
  *      held-transactions.js), approved = false, exactly as the originating
  *      validator stored it.
+ * A transaction that is refused in 3 or in 5 because a holding table
+ * already holds a row with its id or for its account puts that account
+ * into the list of the double spend test (src/votes/double-spend.js).
  *
  * Returns { ok: true, receipt } with the signed transaction approved receipt
  * to answer with (validators.messages.js), or { ok: false, reason }.
@@ -124,7 +130,14 @@ export async function receiveTransactionApproval(body) {
 
   // 3. The transaction itself, same checks as the originating validator.
   const transaction = await verifyTransaction(payload.transaction);
-  if (!transaction.ok) return { ok: false, reason: `transaction: ${transaction.reason}` };
+  if (!transaction.ok) {
+    // Refused because a holding table already holds a row with its id or
+    // for its account: the account goes into the list of the double spend
+    // test (src/votes/double-spend.js). The checks before that one have
+    // passed by then, so the id decodes and the signatures are the account's.
+    if (isHeldConflict(transaction.reason)) noteContested(decodeDigest(payload.transaction.payload.accountId));
+    return { ok: false, reason: `transaction: ${transaction.reason}` };
+  }
 
   // 4. The receipt talks about the transaction it carries.
   if (!digestMatches(payload.transactionId, transaction.transactionId)) {
@@ -132,10 +145,12 @@ export async function receiveTransactionApproval(body) {
   }
 
   // 5. Store it, in the holding table the check named. The constraints are
-  // the backstop for a race, as on the originating validator.
+  // the backstop for a race, as on the originating validator; a row that
+  // lost such a race puts its account into the same list.
   const table = HELD_TABLES[transaction.heldIn];
   const stored = await table.insert({ ...transaction, ogTransaction: payload.transaction });
   if (!stored.inserted) {
+    noteContested(transaction.accountId);
     return { ok: false, reason: `transaction: ${table.conflictReasons[stored.conflict]}` };
   }
 
@@ -323,20 +338,22 @@ function checkProofShape(body) {
  * approved or the dispute approved and two approved verdicts saying
  * success; and its approved fund proposals whose vote has closed and
  * passed the tally. Building the list also archives the closed proposals
- * whose vote failed (fund.service.js findReadyProposalIds). To the leader
+ * whose vote failed (fund.service.js findReadyProposalIds), unless the
+ * caller gives `heldFailedProposals`, an array: then they are put into it
+ * and nothing is archived (leadRound). To the leader
  * round every holding table is another pending table: a ready transaction
  * is listed, ordered and written with the rest (accounts.service.js
  * writeApproved). One that becomes ready between rounds waits for the next
  * one. The hex ids are all the same length, so their string order is their
  * byte order.
  */
-async function findReadyIds() {
+async function findReadyIds(heldFailedProposals) {
   return [
     ...(await findApprovedIds()),
     ...(await findDueIds()),
     ...(await findReadyAssistedIds()),
     ...(await findReadyEscrowIds()),
-    ...(await findReadyProposalIds()),
+    ...(await findReadyProposalIds(heldFailedProposals)),
   ].sort();
 }
 
@@ -412,11 +429,30 @@ const RESTART = Symbol('restart');
  *      anything is sent. Nothing is written while they differ: a
  *      difference is logged, `chain ends differ: <the groups>`, and
  *      settled by settleChainEnds before step 1, after which the round
- *      starts again or ends. The look runs again whenever the round
- *      starts again;
+ *      starts again or ends. With the chain ends level, the peers that
+ *      the look found on a lower break version than this validator asks
+ *      for (break-version.js) are logged, `validator N shows a lower
+ *      break version than this validator asks for, M`, and named in one
+ *      ignore vote (votes.service.js runVote, which holds the higher
+ *      floor for a validator that is up): passed, the round starts again
+ *      without them; not passed, `the round goes on`, with them. Then
+ *      the peers whose tables the look found off at two checks in a row
+ *      (src/daddy/tables-check.js) are logged, `validator N shows tables
+ *      that are not the network's at two checks in a row`, and named in
+ *      one ignore vote the same way. The look runs again whenever the
+ *      round starts again;
  *   1. the ready announcement goes to every counted peer; each answers
  *      with its approved pending list (findReadyIds: approved pending
- *      transactions and due locked ones), in id order;
+ *      transactions and due locked ones), in id order. A peer archives a
+ *      fund proposal whose vote failed while it builds that list. Once
+ *      this validator asks its own break version of the others
+ *      (break-version.js), it does not do so while it builds its own list
+ *      at the top of the round: it holds such a proposal and archives it
+ *      here, right after the announcement has gone out and before the
+ *      answers are settled. So a leader whose list is empty sends no
+ *      announcement and archives nothing, and no leader archives such a
+ *      proposal alone. Before that moment it archives it while it builds
+ *      its own list, as the code of before does;
  *   2. the official list is the ids every one of those lists and this one
  *      holds, in id order;
  *   3. the official list goes to every counted peer; each writes what it
@@ -450,7 +486,10 @@ const RESTART = Symbol('restart');
 async function leadRound() {
   for (;;) {
     if (!(await findIsLeader(env.validator.id))) return;
-    const own = await findReadyIds();
+    // The fund proposals whose vote failed are held, not archived, once
+    // this validator asks its own break version of the others (step 1).
+    const failedProposals = askedBreakVersion() === BREAK_VERSION ? [] : undefined;
+    const own = await findReadyIds(failedProposals);
     if (own.length === 0) return;
 
     // 0. The look (chain-ends.js): every counted validator's chain end,
@@ -462,9 +501,43 @@ async function leadRound() {
       return;
     }
 
-    // 1. Everyone's approved pending list.
+    // The validators that show a lower break version than this one asks
+    // for (break-version.js): one ignore vote names them all, and a named
+    // validator has no vote in it. Passed, the round starts again without
+    // them. Not passed, or below the floor for a validator that is up, the
+    // round goes on with them.
+    if (look.lowerBreakVersion.length > 0) {
+      const ids = look.lowerBreakVersion;
+      console.log(`validator${ids.length > 1 ? 's' : ''} ${ids.join(', ')} show${ids.length > 1 ? '' : 's'} a lower break version than this validator asks for, ${look.asked}`);
+      if ((await runVote(ids, IGNORE)).passed) {
+        console.log('the round starts again');
+        continue;
+      }
+      console.log('the round goes on');
+    }
+
+    // The validators whose tables the look found off at two checks in a
+    // row (src/daddy/tables-check.js): one ignore vote names them all, as
+    // above. One that has taken itself out by now is voted on as a
+    // validator that does not count itself.
+    if (look.tablesOff.length > 0) {
+      const ids = look.tablesOff;
+      console.log(`validator${ids.length > 1 ? 's' : ''} ${ids.join(', ')} show${ids.length > 1 ? '' : 's'} tables that are not the network's at two checks in a row`);
+      if ((await runVote(ids, IGNORE)).passed) {
+        console.log('the round starts again');
+        continue;
+      }
+      console.log('the round goes on');
+    }
+
+    // 1. Everyone's approved pending list. The fund proposals whose vote
+    // failed, held at the top of the round, are archived as soon as the
+    // announcement has gone out: every peer that it reached has archived
+    // them by then.
+    const announced = await sendReadyAnnouncement();
+    if (failedProposals) await archiveFailedProposals(failedProposals);
     const lists = await settleRoundAnswers(
-      await sendReadyAnnouncement(),
+      announced,
       (peers) => sendReadyAnnouncement(peers),
       'sent no approved pending list',
     );
@@ -479,11 +552,15 @@ async function leadRound() {
     console.log(`official list: ${official.length}`);
 
     // 3. Everyone writes, this validator included: the own write right
-    // after the send, so it stands whatever the peers' answers bring.
-    const answers = await sendOfficialList(official);
-    const written = await writeApproved(official);
+    // after the send, so it stands whatever the peers' answers bring. Every
+    // send of this list carries one moment, listedAt, and the own write
+    // takes it too: each validator stores it with the rows the list takes
+    // out, and the tables check goes by it (src/daddy/tables-check.js).
+    const listedAt = new Date().toISOString();
+    const answers = await sendOfficialList(official, undefined, listedAt);
+    const written = await writeApproved(official, listedAt);
     console.log(`wrote ${written.length}`);
-    const receipts = await settleRoundAnswers(answers, (peers) => sendOfficialList(official, peers), 'did not write', { secondSendFirst: true });
+    const receipts = await settleRoundAnswers(answers, (peers) => sendOfficialList(official, peers, listedAt), 'did not write', { secondSendFirst: true });
     if (receipts === RESTART) continue;
     if (receipts === null) return;
     for (const { id, transactionIds } of receipts) {
@@ -648,7 +725,7 @@ export async function receiveOfficialList(body) {
   const checked = await checkLeaderCall(body, OFFICIAL_LIST);
   if (!checked.ok) return checked;
 
-  const written = await writeApproved(checked.payload.transactionIds);
+  const written = await writeApproved(checked.payload.transactionIds, checked.payload.sentAt);
   return {
     ok: true,
     written,

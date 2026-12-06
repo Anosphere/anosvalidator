@@ -4,8 +4,10 @@ import { adoptIgnoredList, catchUp, fetchChainFrom, ownTail, sweepHealth } from 
 import { HELD_ROW_TABLES, readHeldRows, storeHeldRows } from '../held-transactions/held-rows.service.js';
 import { clearHeldRows, dropWrittenHeldRows } from '../held-transactions/written-rows.js';
 import { isObject } from '../util/is-object.js';
+import { findIgnoredUntil } from '../votes/coming-back.js';
 import { IGNORE, INCLUDE } from '../votes/votes.messages.js';
 import { drainReports, runVote } from '../votes/votes.service.js';
+import { askedBreakVersion, breakVersionOf } from './break-version.js';
 import { appliedRegistry } from './registry.service.js';
 import { getHealth, postToValidators } from './validators.client.js';
 import { findActiveValidator, findIsLeader, findLeaderId, setLeader } from './validators.queries.js';
@@ -34,7 +36,13 @@ import { signPayload, verifyPayloadSignature } from './validators.signing.js';
  * meanwhile): the joiner catches up to the leader's tail from the leader
  * alone, the leader runs the include vote, the joiner pulls the holding
  * tables a page at a time and says ready, and the hold ends. A hold also
- * ends when the vote fails, or after JOIN_HOLD_SECONDS.
+ * ends when the vote fails, or after JOIN_HOLD_SECONDS. Two joiners get
+ * no hold and no vote. One that was voted out twice within
+ * IGNORED_SECONDS for saying no or for its tables is answered `ignored`,
+ * with the moment until which it stays out (src/votes/coming-back.js),
+ * and it waits until then. One whose health page shows a lower break
+ * version than this validator asks for is answered `refused`
+ * (break-version.js).
  *
  * `counted` is the in-memory flag every boot starts false: while it is
  * false the app answers 503 "not counted yet" to every POST but the proof
@@ -44,7 +52,9 @@ import { signPayload, verifyPayloadSignature } from './validators.signing.js';
  * (noticeIgnoredAnswers). So does one whose self-check finds it out of
  * step with most of the others twice in a row (self-check.js). And so
  * does a leader whose look before a round finds it behind the network, at
- * once (validators.service.js settleChainEnds).
+ * once (validators.service.js settleChainEnds). A validator whose tables
+ * are off at two tables checks in a row clears the flag too, and joins
+ * again only once the others have voted it out (self-check.js).
  */
 
 /** payload.type of the six join messages. */
@@ -63,23 +73,39 @@ export const CATCH_UP = 'catchUp';
 export const VOTING = 'voting';
 export const INCLUDED = 'included';
 export const REFUSED = 'refused';
-const STATES = Object.freeze([COUNTED, BEHIND, BUSY, CATCH_UP, VOTING, INCLUDED, REFUSED]);
+export const IGNORED = 'ignored';
+const STATES = Object.freeze([COUNTED, BEHIND, BUSY, CATCH_UP, VOTING, INCLUDED, REFUSED, IGNORED]);
 
 /** Whether this validator counts itself: false at boot. */
 let counted = false;
+
+/** When this validator last began to count itself, in milliseconds; null while it does not. */
+let countedAt = null;
 
 /** The in-memory flag, as /health answers it and app.js reads it. */
 export function isCounted() {
   return counted;
 }
 
-/** Sets the flag: true once the join loop finds this validator counted, false when its peers refuse it as ignored, its self-check finds it out of step twice in a row (self-check.js), or, as the leader, its look finds it behind the network (validators.service.js settleChainEnds). */
+/**
+ * The moment this validator last began to count itself, in milliseconds,
+ * or null while it does not. The tables check shows no hash for a cut
+ * before it (src/daddy/tables-check.js).
+ */
+export function countedSince() {
+  return countedAt;
+}
+
+/** Sets the flag: true once the join loop finds this validator counted, false when its peers refuse it as ignored, its self-check finds it out of step twice in a row or finds its tables off at two tables checks in a row (self-check.js), or, as the leader, its look finds it behind the network (validators.service.js settleChainEnds). */
 export function setCounted(flag) {
+  if (flag && !counted) countedAt = Date.now();
+  if (!flag) countedAt = null;
   counted = flag;
 }
 
 /**
- * What every send watches for (validators.messages.js postToPeers): more
+ * What every send through postToPeers watches for (validators.messages.js;
+ * an approval send with `direct` goes past it): more
  * than half of the peers answering 400 `validator <own> is ignored` means
  * the network does not count this validator any more. It stops counting
  * itself and runs the join loop again from its first step.
@@ -136,14 +162,20 @@ async function checkSender({ payload, signature }) {
  * `refused` with the reason when it failed, which ends the hold; any
  * other sender this validator counts is `counted` when its tail is this
  * validator's and `behind` otherwise; any other sender it does not count
+ * is first looked at twice, before anything is held: one that is to stay
+ * out by this validator's own ignore_votes gets `ignored`, with `until`
+ * and the reason (coming-back.js findIgnoredUntil), and one whose health
+ * page shows a lower break version than this validator asks for gets
+ * `refused`, with that as the reason (lowerBreakVersionOf). Otherwise it
  * opens the hold when no round, vote or join is on, else gets `busy`.
  * Returns { ok: true, state, receipt } with the signed answer, or
  * { ok: false, status, body }.
  *
  *   payload: {
  *     type:           'joinAnswer'
- *     state:          counted | behind | busy | catchUp | voting | included | refused
- *     reason:         with refused
+ *     state:          counted | behind | busy | catchUp | voting | included | refused | ignored
+ *     reason:         with refused and with ignored
+ *     until:          with ignored: ISO 8601, the moment until which the joiner stays out
  *     leader:         this validator's id
  *     tailPosition:   this validator's tail
  *     tailRecordHash: hex
@@ -162,13 +194,20 @@ export async function receiveJoinRequest(body) {
   const { id } = sender.validator;
   const tail = await ownTail();
   const sameTail = payload.tailPosition === tail.position && payload.tailRecordHash === tail.recordHash;
-  const answer = (state, reason) => ({ ok: true, state, receipt: buildJoinAnswer({ state, reason, tail, validatorTo: id }) });
+  const answer = (state, reason, until) => ({ ok: true, state, receipt: buildJoinAnswer({ state, reason, until, tail, validatorTo: id }) });
 
   // The joiner this validator holds rounds for gets the hold's states, even
   // once the include vote has made it counted here: the hold ends with
   // ready, not with the count.
   if (joining === null || joining.id !== id) {
     if (!sender.validator.ignored) return answer(sameTail ? COUNTED : BEHIND);
+    // Before anything is held: a validator that stays broke is told until
+    // when it stays out, and one that has not pulled is refused. Neither
+    // costs a hold, a vote or a row.
+    const kept = await findIgnoredUntil(id);
+    if (kept !== null) return answer(IGNORED, kept.reason, kept.until);
+    const lower = await lowerBreakVersionOf(sender.validator);
+    if (lower !== null) return answer(REFUSED, lower);
     if (joining !== null || !takeBusy()) return answer(BUSY);
     const hold = { id, since: Date.now(), vote: null, timer: null };
     hold.timer = setTimeout(() => {
@@ -199,11 +238,12 @@ export async function receiveJoinRequest(body) {
   return answer(REFUSED, reason);
 }
 
-function buildJoinAnswer({ state, reason, tail, validatorTo }) {
+function buildJoinAnswer({ state, reason, until, tail, validatorTo }) {
   const payload = {
     type: JOIN_ANSWER,
     state,
     ...(reason !== undefined && { reason }),
+    ...(until !== undefined && { until }),
     leader: env.validator.id,
     tailPosition: tail.position,
     tailRecordHash: tail.recordHash,
@@ -212,6 +252,22 @@ function buildJoinAnswer({ state, reason, tail, validatorTo }) {
     sentAt: new Date().toISOString(),
   };
   return { payload, signature: signPayload(payload) };
+}
+
+/**
+ * Whether the health page of `validator`, a registry row, shows a lower
+ * break version than this validator asks for (break-version.js): the
+ * reason, in the health check's own words, or null. Null too before this
+ * validator asks a break version, and for a page that cannot be read or
+ * is no validator's page: the hold and the vote then decide, as before.
+ */
+async function lowerBreakVersionOf(validator) {
+  const asked = askedBreakVersion();
+  if (asked === 0) return null;
+  const page = await getHealth(validator);
+  if (page.noAnswer || !isObject(page.body) || !isObject(page.body.chain)) return null;
+  const shown = breakVersionOf(page.body);
+  return shown < asked ? `shows break version ${shown}, own ${asked}` : null;
 }
 
 /**
@@ -370,7 +426,8 @@ function sleep(ms) {
  *      ends the loop, the validator serving but not counted;
  *   4. join requests to the leader (joinThrough) until counted, `counted
  *      at position P`; a refusal, no answer or a stop of the handshake goes
- *      back to step 1 after the wait.
+ *      back to step 1 after the wait, and an answer `ignored` after the
+ *      moment that it names.
  * An error thrown anywhere in it is caught by keepJoining, which runs the
  * loop again after the wait.
  */
@@ -430,8 +487,10 @@ async function joinLoop() {
  * again. When that pass brought nothing new, the joiner is level with
  * most and the leader is the one out of step, so it waits
  * VALIDATOR_CALL_TIMEOUT_SECONDS before it asks again (docs/schemas.md
- * 32.1). Returns COUNTED, 'again' (back to the sweep after the wait) or
- * 'stopped' (the catch-up pass stopped).
+ * 32.1). On `ignored` it waits until the moment that the answer names, at
+ * most IGNORED_SECONDS, and goes back to the sweep. Returns COUNTED,
+ * 'again' (back to the sweep after the wait) or 'stopped' (the catch-up
+ * pass stopped).
  */
 async function joinThrough(leaderId) {
   if (leaderId === null) {
@@ -452,8 +511,8 @@ async function joinThrough(leaderId) {
       console.log(`join: validator ${leader.id} ${answer.reason}`);
       return 'again';
     }
-    const { state, reason, tailPosition, tailRecordHash } = answer.payload;
-    console.log(`join: ${state}${reason !== undefined ? `: ${reason}` : ''}`);
+    const { state, reason, until, tailPosition, tailRecordHash } = answer.payload;
+    console.log(`join: ${state}${until !== undefined ? ` until ${until}` : ''}${reason !== undefined ? `: ${reason}` : ''}`);
 
     switch (state) {
       case COUNTED:
@@ -488,6 +547,9 @@ async function joinThrough(leaderId) {
         return COUNTED;
       }
       case REFUSED:
+        return 'again';
+      case IGNORED:
+        await sleep(Math.min(Math.max(Date.parse(until) - Date.now(), 0), env.network.ignoredSeconds * 1000));
         return 'again';
       default:
         console.log(`join: state ${JSON.stringify(state)} is not one this validator knows`);
@@ -709,6 +771,9 @@ function checkJoinAnswerShape(receipt) {
   if (payload.type !== JOIN_ANSWER) return `payload.type must be "${JOIN_ANSWER}"`;
   if (!STATES.includes(payload.state)) return `payload.state must be one of ${STATES.join(', ')}`;
   if (payload.reason !== undefined && typeof payload.reason !== 'string') return 'payload.reason must be a string when present';
+  if (payload.state === IGNORED || payload.until !== undefined) {
+    if (typeof payload.until !== 'string' || Number.isNaN(Date.parse(payload.until))) return 'payload.until must be a date and time';
+  }
   if (!Number.isInteger(payload.leader)) return 'payload.leader must be an integer';
   const tail = checkTailFields(payload);
   if (tail) return tail;

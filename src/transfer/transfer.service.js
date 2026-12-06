@@ -84,6 +84,19 @@ function lockMinutesFor(accountType) {
   return 0;
 }
 
+/**
+ * How many minutes ahead a transaction with this payload is dated: its
+ * type's lock, for a break-glass move the lock of the sender's account
+ * type (`accountType`), and 0 for a transaction that is no transfer. The
+ * tables check takes it off createdAt, so that a row stands where it came
+ * in (src/daddy/tables-check.js).
+ */
+export function lockMinutesOf(payload, accountType) {
+  const type = TRANSFER_TYPES.get(payload.transactionType);
+  if (!type) return 0;
+  return type.lockMinutes ?? lockMinutesFor(accountType);
+}
+
 /** True when `transactionType` is one of the six transfer types. */
 export function isTransferType(transactionType) {
   return TRANSFER_TYPES.has(transactionType);
@@ -372,12 +385,14 @@ export async function receiveAnosTransfer(body) {
     return { ok: false, reason: table.conflictReasons[stored.conflict] };
   }
 
-  // No answer from a peer, or a refusal from one that fails the health
-  // check: the report, the wait, the one re-send (src/votes/votes.messages.js
-  // settleNoAnswers); any other refusal is a refusal.
+  // No answer from a peer, or a refusal: the reports, the wait, the one
+  // re-send (src/votes/votes.messages.js settleNoAnswers). A refusal that
+  // is not reported there is a refusal. The double spend test looks up
+  // the account under which the transfer waits.
   const approvals = await settleNoAnswers(
     await sendTransactionApproval({ transaction: body, transactionId }),
     (peers) => sendTransactionApproval({ transaction: body, transactionId, peers }),
+    { refused: { transactionId: transactionId.toString('hex') }, contested: accountId },
   );
   const outcome = { ok: true, transactionId: body.payload.transactionId, approvals };
   if (!approvals.every((approval) => approval.approved)) {

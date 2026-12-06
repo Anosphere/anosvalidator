@@ -11,6 +11,7 @@ import {
   proofOfAttachmentAcceptance,
   ready,
   readyAnnouncement,
+  tablesRows,
   transactionApproval,
 } from './validators.handlers.js';
 
@@ -38,3 +39,4 @@ validatorsRouter.post('/no-answer-report', noAnswerReport);
 validatorsRouter.post('/join-request', joinRequest);
 validatorsRouter.post('/held-rows', heldRows);
 validatorsRouter.post('/ready', ready);
+validatorsRouter.post('/tables-rows', tablesRows);

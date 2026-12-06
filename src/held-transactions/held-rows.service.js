@@ -2,7 +2,8 @@ import { ACCOUNT_CREATION, checkCreateAccountSignaturesAndIds } from '../account
 import { KINDS, checkAttachmentSignatures } from '../attachments/attachments.service.js';
 import { canonicalize } from '../crypto/canonical.js';
 import { decodeDigest } from '../crypto/hash.js';
-import { pool, query } from '../db/pool.js';
+import { COPIED, appendLine } from '../daddy/daddy.queries.js';
+import { query } from '../db/pool.js';
 import {
   FUND_PROPOSAL,
   PAYMENT_TO_FUND,
@@ -26,14 +27,19 @@ import {
  * 19): the five holding tables, a page at a time, child rows and
  * attachments with them. The leader's side reads a page as the wire
  * carries it (readHeldRows); the joiner's side checks every row and
- * inserts it with every column as received (storeHeldRows), with plain
- * inserts of its own: the five insert functions of the holding tables are
- * untouched.
+ * inserts it with every column as received (storeHeldRows), by a line of
+ * the daddy table of a kind of its own, copied: the five insert functions
+ * of the holding tables are untouched.
  *
  * On the wire a row is every column of the table in camelCase: bytes as
  * hex, JSONB as it is, timestamps as ISO 8601, booleans and integers as
  * they are; an escrow row carries `arbitrations` and a proposal row
  * `votes`, each child row every column the same way.
+ *
+ * A validator that catches up its tables is given rows by another
+ * validator too (src/daddy/tables-catch-up.js), in the form the tables
+ * check reads. It checks each of them here, as a joiner's row is checked
+ * (checkStoredRow), and stores them itself.
  */
 
 /** The column kinds, which decide how a value travels and lands. */
@@ -257,40 +263,91 @@ async function findStored(table, transactionId) {
   return rows.length === 0 ? null : rows[0].og_transaction;
 }
 
-/** The row and its child rows, inserted with every column as received, in one database transaction. */
+/**
+ * The row and its child rows, inserted with every column as received: one
+ * line of the daddy table, kind copied (src/daddy/daddy.queries.js), whose
+ * trigger inserts the row and its child rows in one statement.
+ */
 async function insertRow(table, spec, wire) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await insertOne(client, table, spec.columns, wire);
-    if (spec.children) {
-      for (const kid of wire[spec.children.key]) {
-        await insertOne(client, spec.children.table, spec.children.columns, kid);
-      }
-    }
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
+  const body = { row: toStored(wire, spec.columns) };
+  if (spec.children) {
+    body.children = wire[spec.children.key].map((kid) => toStored(kid, spec.children.columns));
   }
+  await appendLine(COPIED, table, decodeDigest(wire.transactionId), body);
 }
 
-async function insertOne(client, table, columns, wire) {
-  const names = Object.keys(columns);
-  const placeholders = names.map((column, i) => (columns[column] === JSON_VALUE ? `$${i + 1}::jsonb` : `$${i + 1}`));
-  const values = names.map((column) => fromWire(wire[camel(column)], columns[column]));
-  await client.query(`INSERT INTO ${table} (${names.join(', ')}) VALUES (${placeholders.join(', ')})`, values);
+/**
+ * A wire row as the database writes a row as JSON (to_jsonb), which is
+ * what a copied line carries: the columns by their own names, bytes as \x
+ * and hex, a time as ISO 8601, the rest as received.
+ */
+function toStored(wire, columns) {
+  const stored = {};
+  for (const [column, kind] of Object.entries(columns)) {
+    const value = wire[camel(column)];
+    stored[column] = value === null ? null
+      : kind === BYTES ? `\\x${value}`
+        : kind === TIME ? new Date(value).toISOString()
+          : value;
+  }
+  return stored;
 }
 
-/** A wire value as the database takes it. */
-function fromWire(value, kind) {
-  if (value === null) return null;
-  if (kind === BYTES) return decodeDigest(value);
-  if (kind === JSON_VALUE) return JSON.stringify(value);
-  if (kind === TIME) return new Date(value);
-  return value;
+/**
+ * A row as the database writes it as JSON, back as the wire carries it:
+ * the other way of toStored. A value that has not the stored form of its
+ * kind comes out as it is, and the shape check then refuses it.
+ */
+function fromStored(stored, columns) {
+  const wire = {};
+  for (const [column, kind] of Object.entries(columns)) {
+    const value = stored[column];
+    wire[camel(column)] = value === null || value === undefined ? null
+      : kind === BYTES && typeof value === 'string' && value.startsWith('\\x') ? value.slice(2)
+        : kind === TIME && typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? new Date(value).toISOString()
+          : value;
+  }
+  return wire;
+}
+
+/**
+ * Checks one row of `table` that another validator gave in the form the
+ * tables check reads: `row` the database's own JSON of the row, `children`
+ * that of its child rows (src/daddy/daddy.queries.js findRowsForCheck).
+ * It is what storeHeldRows checks of a row before it stores it: the shape
+ * of every column; the transaction's signature and id checks by its type;
+ * every stored follow-up's signatures, in the slots and the child rows.
+ * Nothing is stored. Resolves with { ok: true } or { ok: false, reason }.
+ */
+export async function checkStoredRow(table, row, children) {
+  const spec = TABLES[table];
+  if (!spec) return { ok: false, reason: `${table} is not a holding table` };
+  if (!isObject(row)) return { ok: false, reason: 'row must be an object' };
+  const wire = fromStored(row, spec.columns);
+  if (spec.children) {
+    if (!Array.isArray(children)) return { ok: false, reason: 'children must be an array' };
+    wire[spec.children.key] = children.map((kid) => (isObject(kid) ? fromStored(kid, spec.children.columns) : kid));
+  }
+  const shape = checkRowShape(wire, spec);
+  if (shape) return { ok: false, reason: shape };
+  const at = `row ${wire.transactionId.slice(0, 8)}`;
+
+  const checked = await checkHeldTransaction(wire.ogTransaction, decodeDigest(wire.transactionId), decodeDigest(wire.accountId));
+  if (!checked.ok) return { ok: false, reason: `${at}: ${checked.reason}` };
+
+  for (const slot of spec.slots) {
+    const object = wire[camel(slot)];
+    if (object === null) continue;
+    const bad = await checkAttachmentSignatures(object, KINDS);
+    if (!bad.ok) return { ok: false, reason: `${at}, ${slot}: ${bad.reason}` };
+  }
+  if (spec.children) {
+    for (const [j, kid] of wire[spec.children.key].entries()) {
+      const bad = await checkAttachmentSignatures(kid.signature, KINDS);
+      if (!bad.ok) return { ok: false, reason: `${at}, ${spec.children.key}[${j}]: ${bad.reason}` };
+    }
+  }
+  return { ok: true };
 }
 
 /** Returns a description of the first structural problem with a wire row of `spec`, or null. */

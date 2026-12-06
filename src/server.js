@@ -1,12 +1,15 @@
 import { ownPublicKeyHex } from './validators/validators.signing.js';
 import { createApp } from './app.js';
 import { env } from './config/env.js';
+import { carryOverHeldRows, daddyTriggerInPlace } from './daddy/daddy.queries.js';
+import { startTablesCheck, stopTablesCheck } from './daddy/tables-check.js';
 import { closePool, query } from './db/pool.js';
 import { PAYMENT_TO_FUND } from './fund/fund.service.js';
 import { balanceTriggerNames, checkChainWrite } from './garlic-chain/garlic-chain.queries.js';
 import { runGenesis } from './genesis/genesis.service.js';
 import { startUnapprovedSweep, stopUnapprovedSweep } from './held-transactions/unapproved-sweep.js';
 import { startMasterpodReports, stopMasterpodReports } from './masterpod/masterpod-reports.js';
+import { BREAK_VERSION, shownBreakVersion } from './validators/break-version.js';
 import { startJoinLoop } from './validators/join.service.js';
 import { applyRegistry } from './validators/registry.service.js';
 import { startSelfCheck, stopSelfCheck } from './validators/self-check.js';
@@ -62,6 +65,40 @@ try {
   process.exit(1);
 }
 
+// The trigger of the daddy table (db/schema.sql) must be in this database.
+// Every write to the five holding tables and their two child tables is a
+// line of that table, and the trigger makes the line's change in its table.
+// Without it this validator would take transactions and hold none of them.
+// A database that the pull's database line has not reached stops the boot
+// here. The unit starts the server again every few seconds
+// (deploy/anos-validator.service), so it comes up by itself once the line
+// has run.
+try {
+  if (!(await daddyTriggerInPlace())) {
+    console.error(
+      'Daddy trigger check failed: the daddy table or its trigger is not in this database yet; ' +
+        'run the database line of the pull, and the validator starts by itself: ' +
+        'sudo -u postgres sh /opt/anos/anossoftware/scripts/setup-db.sh',
+    );
+    process.exit(1);
+  }
+} catch (err) {
+  console.error('Daddy trigger check failed:', err.message);
+  process.exit(1);
+}
+
+// The rows that the holding tables held before they had lines get a line
+// each (src/daddy/daddy.queries.js carryOverHeldRows), before anything is
+// taken or written. After the first start with the daddy table there are
+// none.
+try {
+  const carried = await carryOverHeldRows();
+  if (carried > 0) console.log(`Carried ${carried} held row${carried === 1 ? '' : 's'} over into the daddy table`);
+} catch (err) {
+  console.error('Carrying the held rows over failed:', err.message);
+  process.exit(1);
+}
+
 // The first two accounts, written once per database (src/genesis/). A
 // database that has rows but no genesis accounts cannot be used, so this
 // fails loudly at boot too.
@@ -85,6 +122,14 @@ try {
   process.exit(1);
 }
 
+// The break version (src/validators/break-version.js): the number this
+// code brings, the moment from which it counts, BREAK_VERSION_FROM of
+// network/testnet.env, and the number this validator shows right now.
+console.log(
+  `Break version ${BREAK_VERSION} from ${new Date(env.network.breakVersionFromMs).toISOString()}; ` +
+    `this validator shows ${shownBreakVersion()} now`,
+);
+
 const app = createApp();
 
 const server = app.listen(env.port, () => {
@@ -99,13 +144,19 @@ const server = app.listen(env.port, () => {
   // And the self-check (src/validators/self-check.js): every minute, the
   // first time a minute from now, a counted validator compares itself with
   // what most of the others say, and joins again when it is out of step
-  // twice in a row.
+  // twice in a row. It holds its tables against theirs too: off at a
+  // tables check it catches them up, and off at two in a row it takes
+  // itself out and waits for the others' vote.
   startSelfCheck();
   // And the report of waiting transfers to the masterpod
   // (src/masterpod/masterpod-reports.js): once now, then every minute,
   // so that an account's owner hears of a transfer that has started to
   // wait.
   startMasterpodReports();
+  // And the tables check (src/daddy/tables-check.js): at every full five
+  // minutes of the clock, the hash of the seven waiting tables as they
+  // would be six minutes before, shown on the health page.
+  startTablesCheck();
 });
 
 /** How long a stop waits for a round, a vote or a join that is under way, in milliseconds. */
@@ -124,6 +175,7 @@ async function shutdown(signal) {
   stopUnapprovedSweep();
   stopSelfCheck();
   stopMasterpodReports();
+  stopTablesCheck();
   console.log(`\n${signal} received, shutting down...`);
 
   // Safety net: never hang forever if a connection refuses to close.

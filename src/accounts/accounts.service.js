@@ -3,6 +3,8 @@ import { decodeDigest, digestMatches, sha256 } from '../crypto/hash.js';
 import { decodePublicKey, decodeSignature, verifySignature } from '../crypto/signatures.js';
 import { ACCOUNT_KEYS } from './account-keys.js';
 import { ACCOUNT_TYPES } from './account-types.js';
+import { leftBody } from '../daddy/daddy.queries.js';
+import { cutBetween, lineMoment } from '../daddy/moments.js';
 import { pool } from '../db/pool.js';
 import {
   FUND_PROPOSAL,
@@ -199,12 +201,14 @@ export async function receiveCreateAccount(body) {
     return { ok: false, reason: PENDING_CONFLICT_REASONS[stored.conflict] };
   }
 
-  // No answer from a peer, or a refusal from one that fails the health
-  // check: the report, the wait, the one re-send (src/votes/votes.messages.js
-  // settleNoAnswers); any other refusal is a refusal.
+  // No answer from a peer, or a refusal: the reports, the wait, the one
+  // re-send (src/votes/votes.messages.js settleNoAnswers). A refusal that
+  // is not reported there is a refusal. The double spend test looks up
+  // the account that is being created.
   const approvals = await settleNoAnswers(
     await sendTransactionApproval({ transaction: body, transactionId }),
     (peers) => sendTransactionApproval({ transaction: body, transactionId, peers }),
+    { refused: { transactionId: transactionId.toString('hex') }, contested: accountId },
   );
   const outcome = { ok: true, transactionId: body.payload.transactionId, approvals };
   if (!approvals.every((approval) => approval.approved)) {
@@ -233,11 +237,17 @@ export async function receiveCreateAccount(body) {
  * logs, outcome written; escrow_transfers rows move to logs, outcome
  * written, or, when a dispute signature is present, to archives, outcome
  * arbitratedSuccess, with their arbitrations; fund_proposals rows move to
- * archives, outcome written, with their votes (records.queries.js). Returns
+ * archives, outcome written, with their votes (records.queries.js). Every
+ * row leaves by a `left` line of the daddy table that carries `listedAt`,
+ * the list's sentAt: the one moment that every validator has for this
+ * write (src/daddy/tables-check.js). A pending row is kept in its line only
+ * when a check's cut lies between its own createdAt and that moment
+ * (src/daddy/moments.js cutBetween), which a transfer written within
+ * seconds seldom meets; a row of the other four tables is kept. Returns
  * the ids written, as hex. When the batch write fails nothing was written,
  * the rows stay, and the list is empty.
  */
-export async function writeApproved(transactionIds) {
+export async function writeApproved(transactionIds, listedAt) {
   const ids = transactionIds.map((id) => decodeDigest(id));
   const held = {};
   for (const table of HELD_TABLE_NAMES) {
@@ -246,19 +256,23 @@ export async function writeApproved(transactionIds) {
   const rows = Object.values(held).flat().sort((a, b) => Buffer.compare(a.transactionId, b.transactionId));
   if (!(await writeTransactions(rows))) return [];
 
-  await deletePending(held[PENDING].map(({ transactionId }) => transactionId));
-  await deleteLocked(held[LOCKED_TRANSACTIONS].map(({ transactionId }) => transactionId));
+  const at = lineMoment(listedAt);
+  await deletePending(held[PENDING].map(({ transactionId, ogTransaction }) => ({
+    transactionId,
+    body: leftBody(WRITTEN, at, at !== null && cutBetween(Date.parse(ogTransaction.payload.createdAt), Date.parse(at))),
+  })));
+  await deleteLocked(held[LOCKED_TRANSACTIONS].map(({ transactionId }) => ({ transactionId, body: leftBody(WRITTEN, at) })));
   const client = await pool.connect();
   try {
     for (const { transactionId } of held[ASSISTED_TRANSFERS]) {
-      await moveToLogs(client, ASSISTED_TRANSFERS, WRITTEN, transactionId);
+      await moveToLogs(client, ASSISTED_TRANSFERS, WRITTEN, transactionId, at);
     }
     for (const { transactionId, disputed } of held[ESCROW_TRANSFERS]) {
-      if (disputed) await moveToArchives(client, ESCROW_TRANSFERS, ARBITRATED_SUCCESS, transactionId);
-      else await moveToLogs(client, ESCROW_TRANSFERS, WRITTEN, transactionId);
+      if (disputed) await moveToArchives(client, ESCROW_TRANSFERS, ARBITRATED_SUCCESS, transactionId, at);
+      else await moveToLogs(client, ESCROW_TRANSFERS, WRITTEN, transactionId, at);
     }
     for (const { transactionId } of held[FUND_PROPOSALS]) {
-      await moveToArchives(client, FUND_PROPOSALS, WRITTEN, transactionId);
+      await moveToArchives(client, FUND_PROPOSALS, WRITTEN, transactionId, at);
     }
   } finally {
     client.release();

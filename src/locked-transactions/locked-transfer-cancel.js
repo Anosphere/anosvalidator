@@ -1,4 +1,5 @@
 import { findInSlots } from '../attachments/stored-attachments.js';
+import { lineMoment } from '../daddy/moments.js';
 import { pool } from '../db/pool.js';
 import { LOCKED_TRANSACTIONS } from '../held-transactions/held-transactions.js';
 import { USER_CANCELLED, moveToLogs } from '../records/records.queries.js';
@@ -71,11 +72,11 @@ export const lockedTransferCancel = Object.freeze({
     return markLockedCancellationApproved(transactionId);
   },
 
-  /** The transfer leaves for logs, cancelled by its sender. */
-  async onAccepted(transactionId) {
+  /** The transfer leaves for logs, cancelled by its sender, at the cancel's own date, `signedAt`. */
+  async onAccepted(transactionId, ref, signedAt) {
     const client = await pool.connect();
     try {
-      await moveToLogs(client, LOCKED_TRANSACTIONS, USER_CANCELLED, transactionId);
+      await moveToLogs(client, LOCKED_TRANSACTIONS, USER_CANCELLED, transactionId, lineMoment(signedAt));
     } finally {
       client.release();
     }
