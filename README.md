@@ -258,7 +258,7 @@ The routes that other validators call. `/chain-links` is answered by `garlic-cha
 | `/official-list` | leader | The ids that every validator is ready to write; this one writes what it holds of them and answers the ids written. |
 | `/final-declaration` | leader | The leader ends its round and names the next leader, which this validator records. |
 | `/chain-links` | member | The links above a position, ascending, at most `CHAIN_CHUNK_LINKS`, for a validator that catches up; none for `IGNORED_SECONDS` after it asks for the same links twice. |
-| `/ignore-vote` | validator | A request to vote on whether validators stop or start being counted, from the leader or, when it is named, the next in the ring; `refused` is what they said no to. |
+| `/ignore-vote` | validator | A request to vote on whether validators stop or start being counted, from the leader or, when it is named, the next one not named; `refused` is what they said no to. |
 | `/proof-of-ignore-vote` | validator | The proof of a vote that passed; this validator applies it to its own table. Taken also while this validator does not count itself. |
 | `/no-answer-report` | validator | A report that validators gave no answer, or said no and fail the health check, or with `refused` pass it and said no; the receiver starts the vote if it may. |
 | `/join-request` | member | A joiner asks the leader to be counted and is answered its state; a validator that is not the leader answers who is. |
@@ -395,7 +395,12 @@ holding table when it is:
 - in `fund_proposals`: approved, `vote_closes_at <= now()`, and the tally
   passes. A closed proposal whose tally fails is moved to `archives`,
   outcome `voteFailed`, by the validator that finds it while it builds its
-  list.
+  list. Once a leader asks its own break version of the others, it does
+  not move such a proposal while it builds its own list: it moves it right
+  after its ready announcement has gone out, when every peer that the
+  announcement reached has moved it too. A leader whose list is empty
+  sends no announcement, so the proposal waits in `fund_proposals` on
+  every validator until a round has something to write.
 
 The write, one database transaction per validator, rows in id order
 (`src/accounts/accounts.service.js` `writeTransactions`): an
@@ -565,11 +570,17 @@ fails the health check below, or passes that check and said no to what a
 report names in `refused`, or is found by the leader's look before a round
 (the part "The leader round"); when the validator named is the leader
 itself, the next counted validator after it in the ring starts the vote,
-and the proof makes that starter the leader everywhere. The request goes
+and the proof makes that starter the leader everywhere. Once the
+validators ask their own break version of each other, the starter of such
+a vote is the first counted validator after the leader that the vote does
+not name: a validator whose server is down, or that has taken itself out,
+stays counted until a vote, so the next one after the leader can be named
+in the same vote, and it is passed over. The request goes
 to every counted validator except the starter and the named.
 Each voter checks, in order: the shape; the starter is counted and signed
-it; `voteId`; the starter rule (the leader per the voter's own table, or
-the next in the ring when the leader is named in an ignore vote); every
+it; `voteId`; the starter rule (the leader per the voter's own table, or,
+when the leader is named in an ignore vote, the starter of such a vote, as
+above); every
 named id is an active row, not the starter, not the voter; for ignore none
 is ignored already, for include every one is; for ignore the **floor**:
 the counted rows minus the named, times 100, at least `IGNORE_FLOOR_PERCENT`
@@ -620,8 +631,17 @@ transaction <id>; no vote`, and an empty list is nothing.
 transfer, fund or follow-up endpoint) whose approvals got no answer from
 some peers, or a refusal from peers that fail its own health check (the
 check of a vote, above), sends a **report** naming them to the leader, or
-to the next counted validator after the leader when the leader is among
-them or gives no answer; then it polls its own table once a second, for at
+to the next counted validator after the leader when the leader gives no
+answer, or, when the leader is among them, to the validator that starts
+the vote on a leader (above). Once the originator asks its own break
+version of the others, a report that names the leader is passed on. When
+the validator that it went to gives no answer, or answers with a status
+from 500 up (its doorman's 502 or 504, or its own 503 while it does not
+count itself), the originator names that validator in the report as well,
+logs `<the report> sent to validator N: <what came back>; validator N is
+named as well`, and sends the report to the validator that the rule then
+gives, until one answers otherwise or none is left; it never names
+itself. Then it polls its own table once a second, for at
 most `NO_ANSWER_WAIT_SECONDS` (60), until every one of them is ignored;
 then it sends the approval once more to the ones still counted. A second no
 answer is `validator N gave no answer twice` and fails the submission as a
@@ -634,7 +654,8 @@ others, unless the double spend test or the higher floor speaks against it
 reported stays a refusal. The receiver
 of a report
 answers `200 {}` at once; if it may start a vote (it is the leader, or the
-ids hold its leader and it is the next in the ring) it runs the vote; if it
+ids hold its leader and it is the validator that starts the vote on a
+leader) it runs the vote; if it
 is busy, the ids wait in a queue. The originator's check of a peer that
 refused asks about `counted` too, as an ignore vote does.
 
@@ -1155,8 +1176,9 @@ The answer, `200`: `{ payload: { type: "ignoreVoteAccepted", voteId,
 validatorFrom, validatorTo: startedBy, sentAt }, signature }`.
 
 `POST /no-answer-report`, from any counted validator to the leader, or to
-the next counted validator after the leader when the leader is among the
-ids or gives no answer:
+the next counted validator after the leader when the leader gives no
+answer, or, when the leader is among the ids, to the validator that starts
+the vote on a leader (the part "Ignoring and joining"):
 
 ```
 payload: {

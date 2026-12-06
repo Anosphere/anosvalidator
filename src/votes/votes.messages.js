@@ -15,6 +15,7 @@ import {
   findIgnoredIds,
   findLeaderId,
   findNextCounted,
+  findNextCountedExcept,
 } from '../validators/validators.queries.js';
 import { signPayload, verifyPayloadSignature } from '../validators/validators.signing.js';
 import { wasContested } from './double-spend.js';
@@ -283,11 +284,58 @@ export function checkIgnoreVoteAcceptedReceipt(receipt, { from, to, voteId }) {
 }
 
 /**
+ * Which validator starts the ignore vote on a list that holds the leader:
+ * `leaderId` is this validator's leader and `namedIds` the list, the
+ * leader among it. A report that names the leader goes to that validator
+ * (sendNoAnswerReport), it alone acts on such a report, and a voter
+ * accepts it alone as the starter of such a vote (votes.service.js
+ * handleReport and checkRequest).
+ *
+ *   before this validator asks its own   the next counted validator after
+ *   break version of the others          the leader in the ring
+ *   (validators/break-version.js)        (validators.queries.js
+ *                                        findNextCounted), whether the
+ *                                        list names it or not, as on the
+ *                                        code of before;
+ *   from then on                         the first counted validator after
+ *                                        the leader that the list does not
+ *                                        name (findNextCountedExcept).
+ *
+ * A validator whose server is down, or that has taken itself out, stays
+ * counted until the proof of a vote. So when the leader and the validator
+ * after it are both out, the first rule gives a validator that cannot
+ * start the vote, and nobody else may start it. The second rule passes
+ * over every validator that the list names. Null when no such validator
+ * is counted.
+ */
+export async function findStarterAfterLeader(leaderId, namedIds) {
+  return askedBreakVersion() === BREAK_VERSION
+    ? findNextCountedExcept(leaderId, namedIds)
+    : findNextCounted(leaderId);
+}
+
+/**
  * Sends a report that `validatorIds` gave no answer: to the leader per
- * this validator's own table, or, when the leader is among the ids or gives
- * no answer to the report, to the next counted validator in the ring after
- * the leader (validators.queries.js findNextCounted). Logs where it went
- * and what came back; resolves with nothing.
+ * this validator's own table, or, when the leader gives no answer to the
+ * report, to the next counted validator in the ring after the leader
+ * (validators.queries.js findNextCounted). A report whose ids hold the
+ * leader goes to the validator that starts the vote on a leader
+ * (findStarterAfterLeader). Logs where it went and what came back;
+ * resolves with nothing.
+ *
+ * The passing over, once this validator asks its own break version of the
+ * others (validators/break-version.js). The validator that a report naming
+ * the leader was sent to may give no answer, or answer with a server
+ * error, a status from 500 up: its doorman's 502 or 504 for a worker that
+ * is down, or its own 503 while it does not count itself. Such a validator
+ * cannot start the vote either. This validator names it in the report as
+ * well, signs the report anew and sends it to the validator that the rule
+ * then gives, with one line each time. A 200 ends that, and so does a
+ * status from 400 to 499, which says that the report itself is wrong. It
+ * also ends when no counted validator is left that the report does not
+ * name, and when the report went to this validator itself: a validator
+ * does not name itself. A report that does not name the leader is not
+ * passed on in this way.
  *
  * With `refused` the same report says another thing: the validators
  * answered, pass this validator's health check and said no to that
@@ -303,7 +351,47 @@ export function checkIgnoreVoteAcceptedReceipt(receipt, { from, to, voteId }) {
  *   signature: { key }
  */
 export async function sendNoAnswerReport(validatorIds, refused) {
-  const ids = [...new Set(validatorIds)].sort((a, b) => a - b);
+  let ids = [...new Set(validatorIds)].sort((a, b) => a - b);
+  let { report, named } = signedReport(ids, refused);
+  const outcomeOf = (answer) => (answer.noAnswer ? `no answer: ${answer.reason}` : `answered ${answer.status}`);
+
+  const leaderId = await findLeaderId();
+  if (leaderId === null) {
+    console.log(`${named}: no leader known`);
+    return;
+  }
+  let target = ids.includes(leaderId) ? await findStarterAfterLeader(leaderId, ids) : leaderId;
+  let answer = await postReport(report, target);
+  if (answer.noAnswer && target === leaderId) {
+    target = await findNextCounted(leaderId);
+    answer = await postReport(report, target);
+  }
+
+  // The passing over: the validator that a report naming the leader went
+  // to gave no answer or answered with a server error. It is named as
+  // well, and the report goes to the validator that the rule then gives.
+  while (
+    askedBreakVersion() === BREAK_VERSION
+    && ids.includes(leaderId)
+    && target !== null
+    && target !== env.validator.id
+    && (answer.noAnswer || answer.status >= 500)
+  ) {
+    console.log(`${named} sent to validator ${target}: ${outcomeOf(answer)}; validator ${target} is named as well`);
+    ids = [...ids, target].sort((a, b) => a - b);
+    ({ report, named } = signedReport(ids, refused));
+    target = await findStarterAfterLeader(leaderId, ids);
+    answer = await postReport(report, target);
+  }
+  console.log(`${named} sent to validator ${target}: ${outcomeOf(answer)}`);
+}
+
+/**
+ * A report that names `ids`, distinct and ascending, signed by this
+ * validator, with `refused` when there is one, and how a log line names
+ * it: { report, named }.
+ */
+function signedReport(ids, refused) {
   const payload = {
     type: NO_ANSWER_REPORT,
     validatorIds: ids,
@@ -311,24 +399,10 @@ export async function sendNoAnswerReport(validatorIds, refused) {
     reporter: env.validator.id,
     sentAt: new Date().toISOString(),
   };
-  const report = { payload, signature: signPayload(payload) };
   const named = refused
     ? `report that validator${plural(ids)} ${ids.join(', ')} said no to ${describeRefused(refused)}`
     : `no answer report for validator${plural(ids)} ${ids.join(', ')}`;
-
-  const leaderId = await findLeaderId();
-  if (leaderId === null) {
-    console.log(`${named}: no leader known`);
-    return;
-  }
-  let target = ids.includes(leaderId) ? await findNextCounted(leaderId) : leaderId;
-  let answer = await postReport(report, target);
-  if (answer.noAnswer && target === leaderId) {
-    target = await findNextCounted(leaderId);
-    answer = await postReport(report, target);
-  }
-  const outcome = answer.noAnswer ? `no answer: ${answer.reason}` : `answered ${answer.status}`;
-  console.log(`${named} sent to validator ${target}: ${outcome}`);
+  return { report: { payload, signature: signPayload(payload) }, named };
 }
 
 /** How a log line and a vote's result name what `refused` holds: the transaction, or the follow-up with its transaction, by their ids. */

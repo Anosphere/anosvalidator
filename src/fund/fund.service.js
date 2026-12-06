@@ -739,29 +739,46 @@ export function votePasses({ forWeight, againstWeight }) {
 /**
  * The ids of every fund proposal a leader round may write, in id order, as
  * hex strings: approved, its vote closed, and the tally passing. A closed
- * proposal whose vote failed is moved to archives here, outcome voteFailed,
- * with its votes, by the validator that finds it while building its list;
- * nothing is written for it. It leaves at the moment its vote closed: that
- * is the date its `left` line in the daddy table carries (src/daddy/).
+ * proposal whose vote failed is moved to archives here
+ * (archiveFailedProposals), by the validator that finds it while building
+ * its list; nothing is written for it.
+ *
+ * With `held`, an array, nothing is moved: the closed proposals whose vote
+ * failed are put into it, as fund.queries.js findClosedProposals reports
+ * them, and the caller moves them when it may. A leader builds its list
+ * so once it asks its own break version of the others
+ * (validators.service.js leadRound).
  */
-export async function findReadyProposalIds() {
+export async function findReadyProposalIds(held) {
   const ready = [];
   const failed = [];
   for (const proposal of await findClosedProposals()) {
     (votePasses(proposal) ? ready : failed).push(proposal);
   }
-  if (failed.length > 0) {
-    const client = await pool.connect();
-    try {
-      for (const { transactionId, voteClosesAt } of failed) {
-        await moveToArchives(client, FUND_PROPOSALS, VOTE_FAILED, transactionId, lineMoment(voteClosesAt));
-        console.log('vote failed:', transactionId.toString('hex'));
-      }
-    } finally {
-      client.release();
-    }
-  }
+  if (held) held.push(...failed);
+  else await archiveFailedProposals(failed);
   return ready.map(({ transactionId }) => transactionId.toString('hex'));
+}
+
+/**
+ * Moves each of `failed`, closed proposals whose vote failed as
+ * fund.queries.js findClosedProposals reports them, to archives, outcome
+ * voteFailed, with its votes, and logs `vote failed: <id>`. A proposal
+ * leaves at the moment its vote closed: that is the date its `left` line
+ * in the daddy table carries (src/daddy/), the same on every validator,
+ * whenever each of them moves it.
+ */
+export async function archiveFailedProposals(failed) {
+  if (failed.length === 0) return;
+  const client = await pool.connect();
+  try {
+    for (const { transactionId, voteClosesAt } of failed) {
+      await moveToArchives(client, FUND_PROPOSALS, VOTE_FAILED, transactionId, lineMoment(voteClosesAt));
+      console.log('vote failed:', transactionId.toString('hex'));
+    }
+  } finally {
+    client.release();
+  }
 }
 
 /**

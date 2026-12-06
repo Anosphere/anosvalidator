@@ -976,8 +976,9 @@ CREATE TABLE IF NOT EXISTS ignore_votes (
   -- The validators named.
   validator_ids  INTEGER[]    NOT NULL,
 
-  -- Who started it: the leader, or the next validator in the ring when the
-  -- leader itself is named.
+  -- Who started it: the leader, or, when the leader itself is named, the
+  -- validator that starts such a vote (src/votes/votes.messages.js
+  -- findStarterAfterLeader).
   started_by     INTEGER      NOT NULL,
 
   -- passed or failed.
@@ -993,7 +994,7 @@ COMMENT ON TABLE  ignore_votes               IS 'The votes that change who is co
 COMMENT ON COLUMN ignore_votes.vote_id       IS 'The SHA-256 of the canonical request payload without voteId, 32 raw bytes.';
 COMMENT ON COLUMN ignore_votes.action        IS 'ignore or include.';
 COMMENT ON COLUMN ignore_votes.validator_ids IS 'The validators named, ascending.';
-COMMENT ON COLUMN ignore_votes.started_by    IS 'The starter: the leader, or the next validator in the ring when the leader is named.';
+COMMENT ON COLUMN ignore_votes.started_by    IS 'The starter: the leader, or, when the leader is named, the first counted validator after it that the vote does not name.';
 COMMENT ON COLUMN ignore_votes.outcome       IS 'passed or failed.';
 COMMENT ON COLUMN ignore_votes.record        IS '{ request, receipts }: the signed request and every receipt kept, as JSON.';
 COMMENT ON COLUMN ignore_votes.created_at    IS 'When the row was inserted. Set by default, never changed.';

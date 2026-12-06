@@ -119,6 +119,25 @@ export async function findNextCounted(afterId) {
   return rows.length === 0 ? null : rows[0].id;
 }
 
+/**
+ * The first counted validator in the ring after `afterId` that `exceptIds`
+ * do not hold: the lowest such id above `afterId`, wrapping round to the
+ * lowest such id. Null when there is none. It is findNextCounted with some
+ * validators passed over. A validator whose server is down, or that has
+ * taken itself out, stays counted until the proof of a vote, so the next
+ * counted validator after a leader can be one that the same report or
+ * vote names (src/votes/votes.messages.js findStarterAfterLeader).
+ */
+export async function findNextCountedExcept(afterId, exceptIds) {
+  const { rows } = await query(
+    `SELECT id FROM validators WHERE active AND NOT ignored AND id <> ALL($2::int[])
+     ORDER BY (id > $1) DESC, id
+     LIMIT 1`,
+    [afterId, exceptIds],
+  );
+  return rows.length === 0 ? null : rows[0].id;
+}
+
 /** The counts the floor rule needs: the active rows and, among them, the counted ones. */
 export async function findCounts() {
   const { rows } = await query(

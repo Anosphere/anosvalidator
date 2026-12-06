@@ -9,7 +9,6 @@ import {
   findCounts,
   findIgnoredIds,
   findLeaderId,
-  findNextCounted,
   setIgnored,
 } from '../validators/validators.queries.js';
 import { findCountedSender, isStopping, releaseBusy, runLeader, takeBusy } from '../validators/validators.service.js';
@@ -31,6 +30,7 @@ import {
   checkProofOfIgnoreVoteShape,
   checkReachable,
   describeRefused,
+  findStarterAfterLeader,
   sendIgnoreVote,
   sendProofOfIgnoreVote,
   voteIdOf,
@@ -40,8 +40,11 @@ import { findIgnoreVote, insertIgnoreVote } from './votes.queries.js';
 /**
  * The votes (docs/schemas.md section 19): one rule stays for everything,
  * every counted validator answers or the network stops, and a validator
- * leaves the counted set only by a vote. The leader (or the next counted
- * validator in the ring, when the leader itself is named) starts an ignore
+ * leaves the counted set only by a vote. The leader (or, when the leader
+ * itself is named, the validator that votes.messages.js
+ * findStarterAfterLeader gives: the next counted one in the ring, or,
+ * once the validators ask their own break version of each other, the first
+ * counted one after it that the vote does not name) starts an ignore
  * vote naming the validators that gave no answer, or that refused and fail
  * the health check, or that its look before a round found at another
  * chain end, on a lower break version or with tables that are off at two
@@ -138,8 +141,9 @@ async function checkNamed(row, { action, refused }) {
  * in order: the shape; startedBy is a counted validator whose key verifies
  * the signature; voteId is the hash of the payload without it; the starter
  * rule: startedBy is the leader per this validator's own table, or, when
- * the action is ignore and the named hold this validator's leader, the next
- * counted validator after the leader; every named id is an active row, not
+ * the action is ignore and the named hold this validator's leader, the
+ * validator that starts the vote on a leader (votes.messages.js
+ * findStarterAfterLeader); every named id is an active row, not
  * startedBy, not this validator (except this validator named in an include
  * vote whose proof it applies); for ignore none is ignored already, for
  * include every one is ignored (this validator's own row excepted, as
@@ -166,7 +170,7 @@ async function checkRequest(request, { receiverNamed = false } = {}) {
   const leaderId = await findLeaderId();
   const namesLeader = leaderId !== null && payload.validatorIds.includes(leaderId);
   if (payload.action === IGNORE && namesLeader) {
-    const next = await findNextCounted(leaderId);
+    const next = await findStarterAfterLeader(leaderId, payload.validatorIds);
     if (payload.startedBy !== next) {
       return { ok: false, reason: `startedBy ${payload.startedBy} is not the next validator after the leader` };
     }
@@ -457,15 +461,16 @@ export async function receiveNoAnswerReport(body) {
 
 /**
  * What the receiver of a report does after answering: if it may start a
- * vote (it is the leader, or the ids hold its leader and it is the next
- * counted validator in the ring), startVote, with `refused` when the
+ * vote (it is the leader, or the ids hold its leader and it is the
+ * validator that starts the vote on a leader, votes.messages.js
+ * findStarterAfterLeader), startVote, with `refused` when the
  * report carried it; otherwise a line and nothing.
  */
 export async function handleReport(validatorIds, reporter, refused) {
   const own = env.validator.id;
   const leaderId = await findLeaderId();
   const may = leaderId === own
-    || (leaderId !== null && validatorIds.includes(leaderId) && (await findNextCounted(leaderId)) === own);
+    || (leaderId !== null && validatorIds.includes(leaderId) && (await findStarterAfterLeader(leaderId, validatorIds)) === own);
   const ids = validatorIds.join(', ');
   const why = refused ? ` for ${describeRefused(refused)}` : '';
   if (!may) {
